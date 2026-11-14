@@ -3437,6 +3437,20 @@ fn uniform_top_row(offset_y: f32, content_height: f32, rows: usize) -> usize {
     ((scrolled / row_h).floor() as usize).min(rows - 1)
 }
 
+/// Entry index of the first file on a uniform list row. `parent_row` says the
+/// list starts with the List view's ".." row, which is a list item but not a
+/// file; `cols` is the grid width (1 outside the Icons view).
+fn entry_at_row(row: usize, icons: bool, parent_row: bool, cols: usize) -> usize {
+    let entry = row.saturating_sub(usize::from(parent_row));
+    entry * if icons { cols.max(1) } else { 1 }
+}
+
+/// Row a display entry has to be scrolled to for it to sit on the top of the
+/// viewport — the inverse of [`entry_at_row`].
+fn row_for_entry(entry: usize, icons: bool, parent_row: bool, cols: usize) -> usize {
+    entry / if icons { cols.max(1) } else { 1 } + usize::from(parent_row)
+}
+
 /// Accumulates wheel travel so a burst of small deltas crosses exactly one
 /// level, and a single large notch cannot skip several.
 #[derive(Clone, Copy, Default)]
@@ -5426,13 +5440,10 @@ impl Shuffle {
     /// Entry index of the top visible row in a pane (rows hold `icon_cols`
     /// entries in Icons view, one entry otherwise).
     fn first_visible_entry(&self, pane: usize) -> usize {
-        let view = self.tab(pane).view;
-        let row = self.first_visible_row(pane);
+        let icons = self.tab(pane).view == ViewMode::Icons;
+        let cols = if icons { self.icon_cols(pane) } else { 1 };
         // The ".." row is not an entry: skip it when counting entries.
-        let leading = usize::from(self.has_parent_row(pane));
-        let entry = row.saturating_sub(leading);
-        let cols = if view == ViewMode::Icons { self.icon_cols(pane).max(1) } else { 1 };
-        entry * cols
+        entry_at_row(self.first_visible_row(pane), icons, self.has_parent_row(pane), cols)
     }
 
     /// After a zoom changes the grid geometry, put `entry` back at the top of
@@ -5445,9 +5456,10 @@ impl Shuffle {
         if empty || view == ViewMode::Gallery {
             return;
         }
-        let cols = if view == ViewMode::Icons { self.icon_cols(pane).max(1) } else { 1 };
+        let icons = view == ViewMode::Icons;
+        let cols = if icons { self.icon_cols(pane) } else { 1 };
         // `entry` is a display index; the list may start with the ".." row.
-        let row = entry / cols + usize::from(self.has_parent_row(pane));
+        let row = row_for_entry(entry, icons, self.has_parent_row(pane), cols);
         self.tab(pane).scroll_handle.scroll_to_item_strict(row, ScrollStrategy::Top);
         cx.notify();
     }
@@ -27174,6 +27186,61 @@ mod tests {
         // No layout yet, or an empty list: stay at the top.
         assert_eq!(uniform_top_row(-500.0, 0.0, 100), 0);
         assert_eq!(uniform_top_row(-500.0, 2400.0, 0), 0);
+    }
+
+    #[test]
+    fn zoom_anchor_survives_every_mode_change() {
+        // The two conversions `first_visible_entry` and `restore_top_entry` use,
+        // driven across a whole folder rather than a single happy case.
+        let entries = 100usize;
+        let parent = true;
+
+        // List: the ".." row is item 0, so entries start one row down.
+        assert_eq!(entry_at_row(0, false, parent, 1), 0, "'..' row holds no entry");
+        assert_eq!(entry_at_row(1, false, parent, 1), 0, "first entry starts row 1");
+        assert_eq!(entry_at_row(2, false, parent, 1), 1);
+        assert_eq!(entry_at_row(100, false, parent, 1), entries - 1);
+        // Without the ".." row, display and list indices coincide again.
+        assert_eq!(entry_at_row(0, false, false, 1), 0);
+        assert_eq!(entry_at_row(7, false, false, 1), 7);
+
+        // List -> Icons: the file under the cursor must stay on the top row.
+        for cols in [1usize, 3, 7, 12] {
+            let rows = entries.div_ceil(cols);
+            for row in 0..=entries {
+                let entry = entry_at_row(row, false, parent, cols);
+                if entry >= entries {
+                    continue;
+                }
+                let irow = row_for_entry(entry, true, false, cols);
+                assert!(irow < rows.max(1), "row {irow} past the grid at {cols} columns");
+                assert!(
+                    irow * cols <= entry && entry < (irow + 1) * cols,
+                    "entry {entry} left the top row ({cols} columns, row {row} -> {irow})"
+                );
+            }
+        }
+
+        // Icons -> List: the exact entry comes back at the top, ".." included.
+        for cols in [1usize, 3, 7, 12] {
+            for entry in 0..entries {
+                let row = row_for_entry(entry, false, parent, cols);
+                assert!(row >= 1, "the parent row must stay above the first entry");
+                assert_eq!(entry_at_row(row, false, parent, cols), entry);
+            }
+        }
+
+        // Row starts round-trip exactly in both directions.
+        for cols in [1usize, 3, 7, 12] {
+            for entry in (0..entries).step_by(cols) {
+                let irow = row_for_entry(entry, true, false, cols);
+                assert_eq!(entry_at_row(irow, true, false, cols), entry);
+            }
+        }
+
+        // Degenerate widths never divide by zero or lose the parent offset.
+        assert_eq!(entry_at_row(1, true, false, 0), 1, "zero columns are treated as one");
+        assert_eq!(row_for_entry(5, true, false, 0), 5);
     }
 
     #[test]
