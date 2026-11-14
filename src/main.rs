@@ -4577,9 +4577,8 @@ impl Shuffle {
                 }
                 let mut custom: Vec<ThumbKey> = Vec::new();
                 for msg in batch {
-                    match msg {
-                        ThumbMsg::Ready(key, image) => thumb_cache_insert(key, image),
-                        ThumbMsg::CustomIcon(key) => custom.push(key),
+                    if let Some(key) = thumb_apply_msg(msg) {
+                        custom.push(key);
                     }
                 }
                 if this
@@ -5551,8 +5550,8 @@ impl Shuffle {
     /// Enqueue thumbnails for the rows a pane is drawing right now. Visible
     /// rows only: this is what keeps a 10 000-file folder from generating
     /// anything until the user scrolls to it.
-    fn queue_visible_thumbs(&self, pane: usize, jobs: Vec<ThumbJob>) {
-        queue_thumb_jobs(pane, jobs);
+    fn queue_visible_thumbs(&self, pane: usize, jobs: Vec<ThumbJob>, visible: Vec<ThumbKey>) {
+        queue_thumb_jobs(pane, jobs, visible);
     }
 
     /// Build a folder's **custom Finder icon**. AppKit's icon rendering must
@@ -5563,6 +5562,7 @@ impl Shuffle {
         if thumb_state(&key).is_some() {
             return;
         }
+        let gen = thumb_generation();
         let Some(tiff) = icon_tiff_px(&key.path, key.px as f32) else {
             thumb_cache_insert(key, None);
             return;
@@ -5572,7 +5572,11 @@ impl Shuffle {
             let image = cx
                 .background_spawn(async move { decode_icon_px(&tiff, px) })
                 .await;
-            thumb_cache_insert(key.clone(), image);
+            // The cache may have been cleared (preferences changed) while the
+            // icon was being decoded: drop the result instead of reviving it.
+            if gen == thumb_generation() {
+                thumb_cache_insert(key.clone(), image);
+            }
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -16408,6 +16412,7 @@ impl Shuffle {
                         let thumbs_on = prefs.thumbs;
                         let thumb_px = thumb_bucket(icon_px);
                         let mut wanted: Vec<ThumbJob> = Vec::new();
+                        let mut visible: Vec<ThumbKey> = Vec::new();
                         let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
                         for row in range {
                             let mut cells: Vec<AnyElement> = Vec::with_capacity(cols);
@@ -16433,7 +16438,12 @@ impl Shuffle {
                                         size: entry.size,
                                         px: thumb_px,
                                     };
-                                    let state = thumb_state(&key);
+                                    // Folders with covers get a periodic source
+                                    // check: rewriting `folder.jpg` in place
+                                    // does not move the folder's own mtime.
+                                    let recheck = is_dir && prefs.thumbs_covers;
+                                    let (state, cover_due) = thumb_peek(&key, recheck);
+                                    visible.push(key.clone());
                                     // `None` = never asked. A known failure
                                     // (`Some(None)`) keeps the type icon and is
                                     // not requested again.
@@ -16443,6 +16453,17 @@ impl Shuffle {
                                             is_dir,
                                             covers: prefs.thumbs_covers,
                                             video: prefs.thumbs_video,
+                                            gen: thumb_generation(),
+                                            task: ThumbTask::Build,
+                                        });
+                                    } else if let Some(expected) = cover_due {
+                                        wanted.push(ThumbJob {
+                                            key,
+                                            is_dir,
+                                            covers: true,
+                                            video: false,
+                                            gen: thumb_generation(),
+                                            task: ThumbTask::VerifyCover(expected),
                                         });
                                     }
                                     state.flatten()
@@ -16457,7 +16478,7 @@ impl Shuffle {
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
                         }
                         if thumbs_on {
-                            this.queue_visible_thumbs(pane, wanted);
+                            this.queue_visible_thumbs(pane, wanted, visible);
                         }
                         out
                     }),
@@ -16934,6 +16955,9 @@ impl EntityInputHandler for Shuffle {
 impl Render for Shuffle {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        // Free the textures of every thumbnail the cache dropped since the last
+        // frame. Paint is the only place with the window's sprite atlas at hand.
+        thumb_release_gpu(window);
         // Kick off any pending waterfall folder reads before rendering the tree.
         self.ensure_waterfall_loaded(cx);
         // Leaving a Settings tab (focus was inside it): hand the keyboard back
@@ -21554,6 +21578,20 @@ const THUMB_WORKERS: usize = 3;
 /// Most jobs waiting at once; beyond this the oldest requests are dropped (they
 /// are almost certainly rows the user already scrolled past).
 const THUMB_QUEUE_MAX: usize = 512;
+/// How often a folder's cover source is re-checked while its cell stays on
+/// screen. A cover rewritten in place keeps the folder's own mtime, so the
+/// cache key cannot see it; the recheck is a directory read plus one `stat` on
+/// a worker thread, never on the UI thread.
+const THUMB_COVER_RECHECK: Duration = Duration::from_secs(2);
+/// Generation of the thumbnail cache. Every invalidation (preferences changed,
+/// cache cleared) bumps it, so results of work started before that are dropped
+/// instead of repopulating a cache the user just emptied or re-enabling a
+/// source they just turned off.
+static THUMB_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn thumb_generation() -> u64 {
+    THUMB_GEN.load(Ordering::SeqCst)
+}
 
 /// The square resolution a thumbnail is generated at. Buckets (not exact pixel
 /// sizes) mean the zoom levels reuse each other's work instead of re-asking
@@ -21585,7 +21623,35 @@ struct ThumbKey {
     px: u32,
 }
 
+/// Version of the **cover file** a folder thumbnail was built from. The folder's
+/// own mtime does not move when `folder.jpg` is rewritten in place, so the
+/// cover carries its own stamp and cached entries are rechecked against it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct CoverStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+impl CoverStamp {
+    fn of(path: &Path) -> Option<CoverStamp> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(CoverStamp { mtime: meta.modified().ok(), len: meta.len() })
+    }
+}
+
 /// What a worker should make of a path.
+#[derive(Clone, Debug)]
+enum ThumbTask {
+    /// Decode the file, or the folder's cover / custom icon.
+    Build,
+    /// Re-check a folder's cover source against the stamp its cached image was
+    /// built from. Returns nothing when it still matches.
+    VerifyCover(Option<CoverStamp>),
+}
+
 #[derive(Clone, Debug)]
 struct ThumbJob {
     key: ThumbKey,
@@ -21594,13 +21660,32 @@ struct ThumbJob {
     covers: bool,
     /// Video posters allowed for this job.
     video: bool,
+    /// Cache generation this request belongs to (see [`THUMB_GEN`]).
+    gen: u64,
+    task: ThumbTask,
 }
 
 /// A finished job. `CustomIcon` means the folder carries a Finder custom icon,
 /// which only AppKit can render and therefore has to be built on the UI thread.
 enum ThumbMsg {
-    Ready(ThumbKey, Option<Arc<RenderImage>>),
-    CustomIcon(ThumbKey),
+    Ready {
+        gen: u64,
+        key: ThumbKey,
+        image: Option<Arc<RenderImage>>,
+        /// Folder thumbnails: the cover version behind the image. `Some(None)`
+        /// means "this folder has no cover"; `None` (files, custom icons) is
+        /// never rechecked.
+        cover: Option<Option<CoverStamp>>,
+    },
+    CustomIcon {
+        gen: u64,
+        key: ThumbKey,
+    },
+    /// A folder's cover changed since its thumbnail was built: drop that entry.
+    CoverChanged {
+        gen: u64,
+        key: ThumbKey,
+    },
 }
 
 struct ThumbEntry {
@@ -21608,6 +21693,11 @@ struct ThumbEntry {
     /// Last use, for eviction.
     tick: u64,
     bytes: usize,
+    /// Folder thumbnails built from a cover: the cover version to recheck.
+    /// `None` for files and Finder custom icons, which have no cover source.
+    cover: Option<Option<CoverStamp>>,
+    /// When `cover` was last confirmed against the filesystem.
+    cover_checked: Instant,
 }
 
 /// Thumbnails kept in memory, capped by total decoded size rather than by
@@ -21632,15 +21722,41 @@ impl ThumbCache {
     /// Cached value for `key`; `None` means "not cached" (a cached failure is
     /// `Some(None)`, so a broken file isn't retried on every frame).
     fn get(&mut self, key: &ThumbKey) -> Option<Option<Arc<RenderImage>>> {
-        self.tick += 1;
-        let tick = self.tick;
-        self.map.get_mut(key).map(|e| {
-            e.tick = tick;
-            e.image.clone()
-        })
+        self.peek(key, false).0
     }
 
-    fn insert(&mut self, key: ThumbKey, image: Option<Arc<RenderImage>>) {
+    /// What a paint needs for `key`: the cached state, plus the cover stamp to
+    /// recheck when `recheck` is set and the folder's cover has not been looked
+    /// at for [`THUMB_COVER_RECHECK`]. Claiming a recheck here — not when the
+    /// worker answers — keeps a stalled worker from queueing the same check
+    /// again on every frame.
+    fn peek(
+        &mut self,
+        key: &ThumbKey,
+        recheck: bool,
+    ) -> (Option<Option<Arc<RenderImage>>>, Option<Option<CoverStamp>>) {
+        self.tick += 1;
+        let tick = self.tick;
+        let Some(entry) = self.map.get_mut(key) else {
+            return (None, None);
+        };
+        entry.tick = tick;
+        let mut due = None;
+        if recheck && entry.cover_checked.elapsed() >= THUMB_COVER_RECHECK {
+            if let Some(cover) = entry.cover {
+                entry.cover_checked = Instant::now();
+                due = Some(cover);
+            }
+        }
+        (Some(entry.image.clone()), due)
+    }
+
+    fn insert(
+        &mut self,
+        key: ThumbKey,
+        image: Option<Arc<RenderImage>>,
+        cover: Option<Option<CoverStamp>>,
+    ) {
         let bytes = image
             .as_ref()
             .map(|img| {
@@ -21650,10 +21766,22 @@ impl ThumbCache {
             .unwrap_or(0);
         if let Some(old) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
+            // Same image re-inserted (a recheck that found nothing new): the
+            // atlas entry is still the one in use, so it must not be dropped.
+            if !old.image.as_ref().is_some_and(|o| image.as_ref().is_some_and(|n| Arc::ptr_eq(o, n))) {
+                thumb_gpu_discard(old.image);
+            }
         }
         self.tick += 1;
         self.bytes += bytes;
-        self.map.insert(key, ThumbEntry { image, tick: self.tick, bytes });
+        let entry = ThumbEntry {
+            image,
+            tick: self.tick,
+            bytes,
+            cover,
+            cover_checked: Instant::now(),
+        };
+        self.map.insert(key, entry);
         // Evict least-recently-used entries until both caps are respected.
         // Failures cost no bytes, so the entry count is capped too.
         while (self.bytes > self.budget || self.map.len() > self.count_cap) && !self.map.is_empty() {
@@ -21667,18 +21795,60 @@ impl ThumbCache {
             };
             if let Some(e) = self.map.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
+                thumb_gpu_discard(e.image);
             }
         }
     }
 
+    /// Drop one entry (a folder whose cover changed). Returns whether it existed.
+    fn remove(&mut self, key: &ThumbKey) -> bool {
+        match self.map.remove(key) {
+            Some(e) => {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
+                thumb_gpu_discard(e.image);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn clear(&mut self) {
-        self.map.clear();
+        for (_, e) in self.map.drain() {
+            thumb_gpu_discard(e.image);
+        }
         self.bytes = 0;
     }
 }
 
 thread_local! {
     static THUMB_CACHE: RefCell<ThumbCache> = RefCell::new(ThumbCache::new(THUMB_BUDGET_BYTES));
+    /// Images that left the cache and still hold a tile in GPUI's sprite atlas.
+    /// Releasing them needs the `Window` (and therefore the atlas), which only
+    /// paint has, so evictions queue here and are dropped on the next frame.
+    static THUMB_GPU_GARBAGE: RefCell<Vec<Arc<RenderImage>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Queue an image for release from the sprite atlas. Called for every image the
+/// cache stops holding: a CPU-only cache bound does not bound GPU textures.
+fn thumb_gpu_discard(image: Option<Arc<RenderImage>>) {
+    if let Some(image) = image {
+        THUMB_GPU_GARBAGE.with(|q| q.borrow_mut().push(image));
+    }
+}
+
+/// Release the images queued since the last frame. Must run with the window at
+/// hand, i.e. from paint: GPUI keeps one atlas per window, and a tile that is
+/// still painted is simply uploaded again on the next frame.
+fn thumb_release_gpu(window: &mut Window) {
+    let pending: Vec<Arc<RenderImage>> = THUMB_GPU_GARBAGE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for image in pending {
+        let _ = window.drop_image(image);
+    }
+}
+
+#[cfg(test)]
+fn thumb_gpu_pending() -> Vec<Arc<RenderImage>> {
+    THUMB_GPU_GARBAGE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 /// Read a thumbnail's state without ever generating: `None` = never asked,
@@ -21689,11 +21859,36 @@ fn thumb_state(key: &ThumbKey) -> Option<Option<Arc<RenderImage>>> {
     THUMB_CACHE.with(|c| c.borrow_mut().get(key))
 }
 
+/// State for a paint, plus the cover stamp to recheck when the folder's cover
+/// has not been verified for a while (`is_dir` and covers enabled).
+fn thumb_peek(
+    key: &ThumbKey,
+    recheck: bool,
+) -> (Option<Option<Arc<RenderImage>>>, Option<Option<CoverStamp>>) {
+    THUMB_CACHE.with(|c| c.borrow_mut().peek(key, recheck))
+}
+
 fn thumb_cache_insert(key: ThumbKey, image: Option<Arc<RenderImage>>) {
-    THUMB_CACHE.with(|c| c.borrow_mut().insert(key, image));
+    thumb_cache_insert_with_cover(key, image, None);
+}
+
+fn thumb_cache_insert_with_cover(
+    key: ThumbKey,
+    image: Option<Arc<RenderImage>>,
+    cover: Option<Option<CoverStamp>>,
+) {
+    THUMB_CACHE.with(|c| c.borrow_mut().insert(key, image, cover));
+}
+
+/// Forget one folder's thumbnail (its cover changed on disk).
+fn thumb_cache_remove(key: &ThumbKey) -> bool {
+    THUMB_CACHE.with(|c| c.borrow_mut().remove(key))
 }
 
 fn thumb_cache_clear() {
+    // Anything already being generated belongs to the previous state of the
+    // world: results arriving after this point are dropped by the collector.
+    THUMB_GEN.fetch_add(1, Ordering::SeqCst);
     THUMB_CACHE.with(|c| c.borrow_mut().clear());
 }
 
@@ -21703,7 +21898,12 @@ fn thumb_cache_clear() {
 #[derive(Default)]
 struct ThumbQueue {
     jobs: VecDeque<ThumbJob>,
+    /// Keys waiting in `jobs`.
     queued: HashSet<ThumbKey>,
+    /// Keys a worker has taken and not answered yet. Kept apart from `queued`
+    /// so a paint cannot ask for the same thumbnail twice while it is being
+    /// generated (the worker used to forget the key the moment it started).
+    running: HashSet<ThumbKey>,
     wanted: [HashSet<ThumbKey>; 2],
 }
 
@@ -21735,48 +21935,99 @@ fn thumb_worker_loop() {
         let job = {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                let Some(job) = q.jobs.pop_front() else {
-                    q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                };
-                q.queued.remove(&job.key);
-                // Scrolled away, view changed, or the feature was turned off:
-                // drop it before spending a QuickLook call on it.
-                if q.wanted[0].contains(&job.key) || q.wanted[1].contains(&job.key) {
+                if let Some(job) = thumb_take_next(&mut q) {
                     break job;
                 }
+                q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let key = job.key.clone();
         let msg = generate_thumb(job);
-        if let Some(tx) = THUMB_TX.get() {
-            if tx.unbounded_send(msg).is_err() {
-                return;
+        thumb_worker_done(&key, msg.is_some());
+        if let Some(msg) = msg {
+            if let Some(tx) = THUMB_TX.get() {
+                if tx.unbounded_send(msg).is_err() {
+                    return;
+                }
             }
         }
     }
 }
 
+/// Reserve `key` as running and hand it to a worker, or `None` when the queue
+/// is empty or only holds stale work. Shared by the worker loop and the tests
+/// so both exercise the same state machine.
+fn thumb_take_next(q: &mut ThumbQueue) -> Option<ThumbJob> {
+    loop {
+        let job = q.jobs.pop_front()?;
+        q.queued.remove(&job.key);
+        if q.wanted[0].contains(&job.key) || q.wanted[1].contains(&job.key) {
+            q.running.insert(job.key.clone());
+            return Some(job);
+        }
+    }
+}
+
+/// A worker answered (or dropped) `key`: it may be requested again.
+fn finish_thumb_job(q: &mut ThumbQueue, key: &ThumbKey) {
+    q.running.remove(key);
+}
+
+fn thumb_job_finished(key: &ThumbKey) {
+    let (lock, _) = thumb_queue();
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    finish_thumb_job(&mut q, key);
+}
+
+/// Release a key a worker is done with when it answered nothing. A check that
+/// found nothing sends no message (so the UI is not woken every two seconds for
+/// nothing); without this the key would stay "running" forever and never be
+/// requested again. Answered keys are released by the collector instead.
+fn settle_thumb_job(q: &mut ThumbQueue, key: &ThumbKey, answered: bool) {
+    if !answered {
+        finish_thumb_job(q, key);
+    }
+}
+
+fn thumb_worker_done(key: &ThumbKey, answered: bool) {
+    let (lock, _) = thumb_queue();
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    settle_thumb_job(&mut q, key, answered);
+}
+
 /// Turn one job into an image (or a "needs the main thread" answer). Runs on a
-/// worker thread: no AppKit, only QuickLook and the image decoder.
-fn generate_thumb(job: ThumbJob) -> ThumbMsg {
-    let ThumbJob { key, is_dir, covers, video } = job;
+/// worker thread: no AppKit, only QuickLook and the image decoder. Returns
+/// `None` when the job was only a check that found nothing to change.
+fn generate_thumb(job: ThumbJob) -> Option<ThumbMsg> {
+    let ThumbJob { key, is_dir, covers, video, gen, task } = job;
+    if let ThumbTask::VerifyCover(expected) = task {
+        // The folder's own mtime does not move when its cover file is rewritten
+        // in place, so compare the cover itself (one readdir + one stat).
+        let current = find_folder_cover(&key.path).and_then(|c| CoverStamp::of(&c));
+        if current == expected {
+            return None;
+        }
+        return Some(ThumbMsg::CoverChanged { gen, key });
+    }
     if is_dir {
         if !covers {
-            return ThumbMsg::Ready(key, None);
+            return Some(ThumbMsg::Ready { gen, key, image: None, cover: None });
         }
         // A Finder custom icon is something the user deliberately chose, so it
         // outranks any cover file found in the folder.
         if has_custom_icon(&key.path) {
-            return ThumbMsg::CustomIcon(key);
+            return Some(ThumbMsg::CustomIcon { gen, key });
         }
-        let image = find_folder_cover(&key.path).and_then(|cover| decode_cover(&cover, key.px));
-        return ThumbMsg::Ready(key, image);
+        let cover_path = find_folder_cover(&key.path);
+        let stamp = cover_path.as_deref().and_then(CoverStamp::of);
+        let image = cover_path.as_deref().and_then(|cover| decode_cover(cover, key.px));
+        return Some(ThumbMsg::Ready { gen, key, image, cover: Some(stamp) });
     }
     if !is_image(&key.path) && !(video && is_video(&key.path)) {
-        return ThumbMsg::Ready(key, None);
+        return Some(ThumbMsg::Ready { gen, key, image: None, cover: None });
     }
     let image = ql_thumbnail_timeout(&key.path, f64::from(key.px), THUMB_QL_TIMEOUT);
-    ThumbMsg::Ready(key, image)
+    Some(ThumbMsg::Ready { gen, key, image, cover: None })
 }
 
 /// How long a worker waits for QuickLook before giving up on one file. Note
@@ -21784,6 +22035,36 @@ fn generate_thumb(job: ThumbJob) -> ThumbMsg {
 /// framework does not promise to interrupt work already in progress, so a
 /// wedged call can still hold its worker until it returns on its own.
 const THUMB_QL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Apply one worker answer to the cache. An answer from a generation that has
+/// since been invalidated (preferences changed, cache cleared) is dropped: it
+/// would repopulate a cache the user just emptied, or revive a source they
+/// just turned off. Its image was never painted, so it holds no GPU tile.
+/// Returns the folder whose custom Finder icon must be built on the UI thread.
+fn thumb_apply_msg(msg: ThumbMsg) -> Option<ThumbKey> {
+    match msg {
+        ThumbMsg::Ready { gen, key, image, cover } => {
+            thumb_job_finished(&key);
+            if gen == thumb_generation() {
+                thumb_cache_insert_with_cover(key, image, cover);
+            }
+            None
+        }
+        ThumbMsg::CustomIcon { gen, key } => {
+            thumb_job_finished(&key);
+            (gen == thumb_generation()).then_some(key)
+        }
+        ThumbMsg::CoverChanged { gen, key } => {
+            thumb_job_finished(&key);
+            // Drop the stale entry: the next repaint asks for a fresh
+            // thumbnail, built from the cover that changed.
+            if gen == thumb_generation() {
+                thumb_cache_remove(&key);
+            }
+            None
+        }
+    }
+}
 
 /// Which queued job to abandon when the queue is full: the oldest one no pane
 /// is looking at anymore, else the oldest overall. Jobs are appended in
@@ -21796,15 +22077,39 @@ fn thumb_drop_index(jobs: &VecDeque<ThumbJob>, wanted: &[HashSet<ThumbKey>; 2]) 
 
 /// Replace what a pane considers worth generating, and enqueue the missing
 /// keys (visible rows first — `jobs` is built in reading order).
-fn queue_thumb_jobs(pane: usize, jobs: Vec<ThumbJob>) {
+fn queue_thumb_jobs(pane: usize, jobs: Vec<ThumbJob>, visible: Vec<ThumbKey>) {
     let slot = pane.min(1);
     thumb_workers_start();
     let (lock, cvar) = thumb_queue();
     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-    q.wanted[slot].clear();
+    let gen = thumb_generation();
+    enqueue_thumb_jobs(&mut q, slot, jobs, visible, gen);
+    cvar.notify_all();
+}
+
+/// Replace a pane's wanted set and enqueue what is neither running nor already
+/// waiting. Split from [`queue_thumb_jobs`] so the tests can drive the same
+/// state machine on their own queue, with real threads and no QuickLook.
+///
+/// `visible` is every key the pane is drawing, not just the ones that need
+/// work: a worker drops a job whose key is no longer on screen, so a cover
+/// recheck claimed one frame ago must stay "wanted" while the cell is still
+/// there.
+fn enqueue_thumb_jobs(
+    q: &mut ThumbQueue,
+    slot: usize,
+    jobs: Vec<ThumbJob>,
+    visible: Vec<ThumbKey>,
+    gen: u64,
+) {
+    q.wanted[slot] = visible.into_iter().collect();
     for job in jobs {
-        q.wanted[slot].insert(job.key.clone());
-        if q.queued.contains(&job.key) {
+        // Work created before an invalidation is not worth starting.
+        if job.gen != gen {
+            continue;
+        }
+        // Already waiting, or being generated right now: one request per key.
+        if q.queued.contains(&job.key) || q.running.contains(&job.key) {
             continue;
         }
         // Queue full: abandon the oldest request no pane is looking at anymore
@@ -21819,7 +22124,6 @@ fn queue_thumb_jobs(pane: usize, jobs: Vec<ThumbJob>) {
         q.queued.insert(job.key.clone());
         q.jobs.push_back(job);
     }
-    cvar.notify_all();
 }
 
 /// Forget a pane's visible set (view change, navigation, feature turned off).
@@ -21833,6 +22137,11 @@ fn clear_thumb_wanted(pane: Option<usize>) {
             q.wanted[1].clear();
             q.jobs.clear();
             q.queued.clear();
+            // In-flight work is abandoned too. Its result is dropped by the
+            // generation check, and forgetting the keys here means a folder
+            // re-opened right away does not wait for a worker that may still be
+            // stuck inside QuickLook.
+            q.running.clear();
         }
     }
 }
@@ -27945,19 +28254,19 @@ mod tests {
             let frame = image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]));
             render_image_from_rgba(frame)
         };
-        cache.insert(a.clone(), img());
-        cache.insert(b.clone(), img());
+        cache.insert(a.clone(), img(), None);
+        cache.insert(b.clone(), img(), None);
         assert_eq!(cache.bytes, 64 * 64 * 4 * 2);
         // Touch `a` so `b` becomes the least recently used, then overflow.
         assert!(cache.get(&a).is_some());
-        cache.insert(c.clone(), img());
+        cache.insert(c.clone(), img(), None);
         assert!(cache.bytes <= cache.budget, "budget overflowed: {}", cache.bytes);
         assert!(cache.get(&a).is_some(), "recently used entry was evicted");
         assert!(cache.get(&b).is_none(), "least recently used entry survived");
 
         // Failures are remembered as failures (no repeated QuickLook work).
         let bad = thumb_key_for(Path::new("/broken.heic"), 9, 64);
-        cache.insert(bad.clone(), None);
+        cache.insert(bad.clone(), None, None);
         assert_eq!(cache.get(&bad), Some(None));
 
         cache.clear();
@@ -27990,7 +28299,7 @@ mod tests {
         let mut cache = ThumbCache::with_caps(THUMB_BUDGET_BYTES, 3);
         for i in 0..5 {
             let key = thumb_key_for(Path::new(&format!("/review/cap-{i}.mkv")), 0, 64);
-            cache.insert(key, None);
+            cache.insert(key, None, None);
         }
         assert_eq!(cache.map.len(), 3, "entry cap ignored");
         assert_eq!(cache.bytes, 0);
@@ -27999,7 +28308,7 @@ mod tests {
         for i in 0..3 {
             let key = thumb_key_for(Path::new(&format!("/review/img-{i}.png")), 0, 64);
             let frame = image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]));
-            tight.insert(key, render_image_from_rgba(frame));
+            tight.insert(key, render_image_from_rgba(frame), None);
         }
         assert!(tight.bytes <= tight.budget);
         assert_eq!(tight.map.len(), 1);
@@ -28012,6 +28321,8 @@ mod tests {
             is_dir: false,
             covers: false,
             video: false,
+            gen: thumb_generation(),
+            task: ThumbTask::Build,
         };
         let jobs: VecDeque<ThumbJob> = (0..5).map(mk).collect();
         let mut wanted: [HashSet<ThumbKey>; 2] = [HashSet::new(), HashSet::new()];
@@ -28058,22 +28369,321 @@ mod tests {
             size: 0,
             px,
         };
-        let job = |covers: bool, video: bool| ThumbJob { key: key(64), is_dir: true, covers, video };
-        assert!(matches!(generate_thumb(job(true, true)), ThumbMsg::Ready(_, Some(_))));
-        assert!(matches!(generate_thumb(job(false, true)), ThumbMsg::Ready(_, None)));
+        let job = |covers: bool, video: bool| ThumbJob {
+            key: key(64),
+            is_dir: true,
+            covers,
+            video,
+            gen: thumb_generation(),
+            task: ThumbTask::Build,
+        };
+        let built = generate_thumb(job(true, true)).expect("a build always answers");
+        assert!(matches!(built, ThumbMsg::Ready { image: Some(_), cover: Some(Some(_)), .. }));
+        let built = generate_thumb(job(false, true)).expect("a build always answers");
+        assert!(
+            matches!(built, ThumbMsg::Ready { image: None, cover: None, .. }),
+            "covers off must not look at the folder"
+        );
 
         // A video is only touched when the video switch is on.
         let movie = dir.join("clip.mp4");
         fs::write(&movie, b"not really a movie").unwrap();
         let vkey = ThumbKey { path: movie, mtime: None, size: 0, px: 64 };
-        let vjob = |video: bool| ThumbJob { key: vkey.clone(), is_dir: false, covers: true, video };
-        assert!(matches!(generate_thumb(vjob(false)), ThumbMsg::Ready(_, None)));
-        if let ThumbMsg::Ready(_, img) = generate_thumb(vjob(true)) {
+        let vjob = |video: bool| ThumbJob {
+            key: vkey.clone(),
+            is_dir: false,
+            covers: true,
+            video,
+            gen: thumb_generation(),
+            task: ThumbTask::Build,
+        };
+        let built = generate_thumb(vjob(false)).expect("a build always answers");
+        assert!(matches!(built, ThumbMsg::Ready { image: None, .. }));
+        if let Some(ThumbMsg::Ready { image, .. }) = generate_thumb(vjob(true)) {
             // Whatever QuickLook makes of a fake .mp4, it must not be generated
             // by the "video off" branch above.
-            let _ = img;
+            let _ = image;
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn thumb_job(key: ThumbKey) -> ThumbJob {
+        ThumbJob {
+            key,
+            is_dir: false,
+            covers: false,
+            video: false,
+            gen: thumb_generation(),
+            task: ThumbTask::Build,
+        }
+    }
+
+    #[test]
+    fn thumbnails_that_leave_the_cache_are_released_for_the_gpu() {
+        // The byte and entry budgets bound the CPU copy only. Every image that
+        // leaves the cache must also be queued for release from the sprite
+        // atlas, or the GPU keeps a texture per thumbnail ever generated.
+        let _ = thumb_gpu_pending(); // drop anything earlier tests queued
+        let img = || {
+            let frame = image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]));
+            render_image_from_rgba(frame)
+        };
+        let a = thumb_key_for(Path::new("/gpu/a.png"), 0, 64);
+        let b = thumb_key_for(Path::new("/gpu/b.png"), 0, 64);
+        let mut cache = ThumbCache::with_caps(64 * 64 * 4, 1);
+        // Every call drains what paint would release, so accumulate.
+        let mut released = 0;
+
+        cache.insert(a.clone(), img(), None);
+        released += thumb_gpu_pending().len();
+        assert_eq!(released, 0, "a live entry must keep its texture");
+
+        // Replacing an entry releases the image it replaced.
+        cache.insert(a.clone(), img(), None);
+        released += thumb_gpu_pending().len();
+        assert_eq!(released, 1, "replacement leaked a texture");
+
+        // Eviction releases the evicted image.
+        cache.insert(b.clone(), img(), None);
+        released += thumb_gpu_pending().len();
+        assert_eq!(cache.map.len(), 1);
+        assert_eq!(released, 2, "eviction leaked a texture");
+
+        // Re-inserting the very same image must NOT release a tile still shown.
+        let same = cache.get(&b).flatten().expect("b is cached");
+        cache.insert(b.clone(), Some(same), None);
+        released += thumb_gpu_pending().len();
+        assert_eq!(released, 2, "live image released twice");
+
+        // Clearing releases what is left, and only that.
+        cache.clear();
+        released += thumb_gpu_pending().len();
+        assert_eq!(released, 3);
+        cache.clear();
+        released += thumb_gpu_pending().len();
+        assert_eq!(released, 3, "clear released a missing image");
+    }
+
+    #[test]
+    fn late_results_never_repopulate_an_invalidated_cache() {
+        // Preferences changed (or the cache was cleared) while a worker was
+        // busy: its answer belongs to a state of the world that is gone.
+        let key = thumb_key_for(Path::new("/gen/late.png"), 0, 64);
+        let old = thumb_generation();
+        thumb_cache_clear();
+        assert!(thumb_generation() > old, "clearing must invalidate in-flight work");
+
+        let img = || {
+            let frame = image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]));
+            render_image_from_rgba(frame)
+        };
+        let late = ThumbMsg::Ready { gen: old, key: key.clone(), image: img(), cover: None };
+        assert!(thumb_apply_msg(late).is_none());
+        assert!(thumb_state(&key).is_none(), "a late answer repopulated the cache");
+
+        // A Finder custom icon from the old generation must not be built either.
+        let stale = ThumbMsg::CustomIcon { gen: old, key: key.clone() };
+        assert!(thumb_apply_msg(stale).is_none());
+
+        // The same answers from the current generation are honoured.
+        let fresh = ThumbMsg::Ready { gen: thumb_generation(), key: key.clone(), image: img(), cover: None };
+        assert!(thumb_apply_msg(fresh).is_none());
+        assert!(matches!(thumb_state(&key), Some(Some(_))), "a fresh answer was dropped");
+        let icon = ThumbMsg::CustomIcon { gen: thumb_generation(), key: key.clone() };
+        assert_eq!(thumb_apply_msg(icon).as_ref(), Some(&key));
+    }
+
+    #[test]
+    fn a_running_thumbnail_is_not_queued_again() {
+        // Two panes showing the same file, or a repaint during generation: one
+        // job per key, from the moment a worker takes it until its answer lands.
+        let mut q = ThumbQueue::default();
+        let key = thumb_key_for(Path::new("/queue/running.png"), 0, 64);
+        let gen = thumb_generation();
+
+        let job = thumb_job(key.clone());
+        enqueue_thumb_jobs(&mut q, 0, vec![job.clone()], vec![key.clone()], gen);
+        let taken = thumb_take_next(&mut q).expect("a worker takes the job");
+        assert_eq!(taken.key, key);
+        assert!(q.running.contains(&key));
+        assert!(!q.queued.contains(&key));
+
+        // The second pane asks for the same cell while it is in flight.
+        enqueue_thumb_jobs(&mut q, 1, vec![job.clone()], vec![key.clone()], gen);
+        assert!(q.jobs.is_empty(), "the same key was queued while still running");
+
+        // Once the answer is applied the key can be asked for again (new zoom
+        // bucket, eviction, …).
+        finish_thumb_job(&mut q, &key);
+        enqueue_thumb_jobs(&mut q, 0, vec![job.clone()], vec![key.clone()], gen);
+        assert_eq!(q.jobs.len(), 1, "a finished key stayed blocked");
+
+        // A cover check that finds nothing answers nothing: the worker still
+        // has to release the key, or it stays blocked and never rechecks.
+        let mut q = ThumbQueue::default();
+        let check = ThumbJob { task: ThumbTask::VerifyCover(None), ..job.clone() };
+        enqueue_thumb_jobs(&mut q, 0, vec![check], vec![key.clone()], gen);
+        let taken = thumb_take_next(&mut q).expect("a worker takes the check");
+        assert!(q.running.contains(&taken.key));
+        settle_thumb_job(&mut q, &taken.key, false);
+        assert!(!q.running.contains(&key), "an unanswered check left the key blocked");
+        // And the key can be checked again on the next pass.
+        enqueue_thumb_jobs(&mut q, 0, vec![job.clone()], vec![key.clone()], gen);
+        assert_eq!(q.jobs.len(), 1, "the key could not be requested again");
+
+        // A cell the pane is still drawing keeps its job; a recheck claimed on
+        // the previous frame must not be dropped just because this frame has
+        // nothing new to enqueue for it.
+        let mut q = ThumbQueue::default();
+        let verify = ThumbJob { task: ThumbTask::VerifyCover(None), ..job.clone() };
+        enqueue_thumb_jobs(&mut q, 0, vec![verify], vec![key.clone()], gen);
+        enqueue_thumb_jobs(&mut q, 0, Vec::new(), vec![key.clone()], gen);
+        assert_eq!(q.jobs.len(), 1, "a visible cell lost its queued check");
+        assert!(thumb_take_next(&mut q).is_some(), "the check was discarded as invisible");
+    }
+
+    #[test]
+    fn concurrent_panes_never_duplicate_a_thumbnail_job() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        let q = Arc::new(std::sync::Mutex::new(ThumbQueue::default()));
+        let keys: Vec<ThumbKey> = (0..4)
+            .map(|i| thumb_key_for(Path::new(&format!("/race/{i}.png")), 0, 64))
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let running_threads = Arc::new(AtomicUsize::new(0));
+
+        let mut panes = Vec::new();
+        for pane in 0..2 {
+            let q = q.clone();
+            let keys = keys.clone();
+            let stop = stop.clone();
+            let running_threads = running_threads.clone();
+            panes.push(std::thread::spawn(move || {
+                running_threads.fetch_add(1, AtomicOrdering::SeqCst);
+                for _ in 0..2000 {
+                    if stop.load(AtomicOrdering::SeqCst) {
+                        break;
+                    }
+                    let jobs: Vec<ThumbJob> = keys.iter().cloned().map(thumb_job).collect();
+                    let mut guard = q.lock().unwrap();
+                    enqueue_thumb_jobs(&mut guard, pane, jobs, keys.clone(), thumb_generation());
+                }
+            }));
+        }
+
+        // Let both panes start before draining, so the drain really races them.
+        let mut spins = 0;
+        while running_threads.load(AtomicOrdering::SeqCst) < 2 || q.lock().unwrap().jobs.is_empty() {
+            std::thread::yield_now();
+            spins += 1;
+            assert!(spins < 1_000_000, "the panes never started");
+        }
+
+        // Drain while both panes keep asking, checking the invariant each time.
+        let mut served = 0;
+        for _ in 0..4000 {
+            let mut guard = q.lock().unwrap();
+            let Some(job) = thumb_take_next(&mut guard) else {
+                std::thread::yield_now();
+                continue;
+            };
+            assert!(guard.running.contains(&job.key), "taken job not marked running");
+            assert!(!guard.queued.contains(&job.key), "key queued and running at once");
+            finish_thumb_job(&mut guard, &job.key);
+            served += 1;
+        }
+        stop.store(true, AtomicOrdering::SeqCst);
+        for pane in panes {
+            pane.join().unwrap();
+        }
+        assert!(served > 0, "the race never ran");
+        assert!(
+            running_threads.load(AtomicOrdering::SeqCst) == 2,
+            "both panes must have raced"
+        );
+        let guard = q.lock().unwrap();
+        let queued: HashSet<&ThumbKey> = guard.jobs.iter().map(|j| &j.key).collect();
+        assert_eq!(queued.len(), guard.jobs.len(), "duplicate keys in the queue");
+        assert!(guard.jobs.len() <= keys.len());
+    }
+
+    #[test]
+    fn a_cover_rewritten_in_place_is_noticed() {
+        let d = scratch("thumb-cover-recheck");
+        let album = d.join("album");
+        fs::create_dir(&album).unwrap();
+        let cover = album.join("folder.png");
+        solid_png(&cover, 16, 16);
+
+        let key = ThumbKey { path: album.clone(), mtime: None, size: 0, px: 64 };
+        let build = || ThumbJob {
+            key: key.clone(),
+            is_dir: true,
+            covers: true,
+            video: false,
+            gen: thumb_generation(),
+            task: ThumbTask::Build,
+        };
+        let verify = |stamp| ThumbJob { task: ThumbTask::VerifyCover(Some(stamp)), ..build() };
+
+        let Some(ThumbMsg::Ready { image, cover: Some(Some(stamp)), .. }) = generate_thumb(build()) else {
+            panic!("a folder with folder.png must build a cover");
+        };
+        assert!(image.is_some());
+        thumb_cache_insert_with_cover(key.clone(), image, Some(Some(stamp)));
+        assert!(matches!(thumb_state(&key), Some(Some(_))));
+
+        // Unchanged: the check says nothing, so the cache does not churn.
+        assert!(generate_thumb(verify(stamp)).is_none(), "an unchanged cover was reported as new");
+
+        // Rewritten in place: same path, same folder mtime, different bytes.
+        solid_png(&cover, 24, 24);
+        let changed = generate_thumb(verify(stamp)).expect("an in-place rewrite went unnoticed");
+        thumb_apply_msg(changed);
+        assert!(thumb_state(&key).is_none(), "the stale cover stayed cached");
+
+        // Rebuilding picks the new artwork up, and deleting it is a change too.
+        let Some(ThumbMsg::Ready { image, cover: Some(Some(stamp2)), .. }) = generate_thumb(build()) else {
+            panic!("the rebuilt cover must decode");
+        };
+        thumb_cache_insert_with_cover(key.clone(), image, Some(Some(stamp2)));
+        assert_ne!(stamp2, stamp);
+        fs::remove_file(&cover).unwrap();
+        assert!(generate_thumb(verify(stamp2)).is_some(), "a deleted cover was not noticed");
+
+        // A different cover file appearing later changes the answer as well.
+        solid_png(&album.join("cover.png"), 12, 12);
+        let Some(ThumbMsg::Ready { cover: Some(Some(stamp3)), image: Some(_), .. }) =
+            generate_thumb(build())
+        else {
+            panic!("cover.png must be used once folder.png is gone");
+        };
+        assert_ne!(stamp3, stamp2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cover_rechecks_are_rate_limited_and_skip_plain_files() {
+        let mut cache = ThumbCache::with_caps(THUMB_BUDGET_BYTES, 8);
+        let stamp = CoverStamp { mtime: None, len: 12 };
+        let dir = thumb_key_for(Path::new("/recheck/album"), 0, 64);
+        cache.insert(dir.clone(), None, Some(Some(stamp)));
+        // Just built: nothing to recheck yet.
+        assert_eq!(cache.peek(&dir, true).1, None);
+        // Same stamp, but the interval has elapsed: one check, then throttled.
+        cache.map.get_mut(&dir).unwrap().cover_checked =
+            Instant::now().checked_sub(THUMB_COVER_RECHECK * 2).expect("process uptime");
+        assert_eq!(cache.peek(&dir, true).1, Some(Some(stamp)));
+        assert_eq!(cache.peek(&dir, true).1, None, "the recheck was not rate limited");
+        // Plain files and Finder custom icons have no cover source to check.
+        let file = thumb_key_for(Path::new("/recheck/a.png"), 0, 64);
+        cache.insert(file.clone(), None, None);
+        cache.map.get_mut(&file).unwrap().cover_checked =
+            Instant::now().checked_sub(THUMB_COVER_RECHECK * 2).expect("process uptime");
+        assert_eq!(cache.peek(&file, true).1, None);
+        // Asking for a recheck is what opts in: paint does it only for folders.
+        assert_eq!(cache.peek(&dir, false).1, None);
     }
 
     fn default_thumbs_off() -> Prefs {
