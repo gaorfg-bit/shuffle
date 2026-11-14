@@ -16201,7 +16201,17 @@ impl Shuffle {
         } else {
             0.0
         };
-        div()
+        // Drop targets, from the chips outward: a chip inserts at its index, the
+        // free space after the "+" appends, and the right end splits the pane
+        // (the way the same gesture works in the content area).
+        //
+        // None of these live on the strip itself: GPUI dispatches a drop to the
+        // *last painted* listener first, so a listener on the strip would run
+        // before its own children and swallow every chip drop.
+        let dragging = cx.has_active_drag() && TAB_DRAG_LIVE.load(Ordering::Relaxed);
+        let split_target = self.panes.len();
+        let strip = div()
+            .relative()
             .flex_none()
             .flex()
             .items_center()
@@ -16212,12 +16222,7 @@ impl Shuffle {
             .bg(rgb(t.sidebar))
             .border_b_1()
             .border_color(rgb(t.border))
-            // Dropping on empty strip space appends to this pane.
             .drag_over::<TabDrag>(|s, _, _, _| s.bg(rgb(theme().hover)))
-            .on_drop(cx.listener(move |this, from: &TabDrag, _, cx| {
-                let len = this.pane(pane).tabs.len();
-                this.move_tab(*from, pane, len, cx);
-            }))
             .children(chips)
             .child(
                 div()
@@ -16238,6 +16243,35 @@ impl Shuffle {
                         this.new_tab_in(pane, cx);
                     })),
             )
+            // Empty space right of the "+": append the dragged tab.
+            .child(
+                div()
+                    .id(("tab-space", pane))
+                    .flex_1()
+                    .h_full()
+                    .on_drop(cx.listener(move |this, from: &TabDrag, _, cx| {
+                        let len = this.pane(pane).tabs.len();
+                        this.move_tab(*from, pane, len, cx);
+                    })),
+            );
+        if !dragging {
+            return strip;
+        }
+        strip.child(
+            div()
+                .id(("tab-split", pane))
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(relative(0.25))
+                .border_l_2()
+                .border_color(rgb(t.accent))
+                .drag_over::<TabDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
+                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                    this.move_tab(*drag, split_target, 0, cx);
+                })),
+        )
     }
 
     /// Render one pane: tab strip → path bar → column header → virtualized
