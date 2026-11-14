@@ -23,12 +23,12 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Local};
 use gpui::{
     actions, anchored, div, ease_out_quint, img, point, prelude::*, px, relative, rgb, rgba, size, ElementInputHandler,
-    EntityInputHandler, UTF16Selection,
+    EntityInputHandler, UTF16Selection, DispatchPhase, Element, InspectorElementId, LayoutId,
     uniform_list, Animation, AnimationExt, AnyElement, App,
     Application, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, ElementId, Entity, ExternalPaths, FocusHandle, FontWeight, ImageSource,
     KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     PathPromptOptions, Rgba,
-    HighlightStyle, RenderImage, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StyledText, TitlebarOptions,
+    HighlightStyle, RenderImage, ScrollDelta, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StyledText, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 use objc2::runtime::NSObjectProtocol;
@@ -1262,6 +1262,20 @@ fn sort_key_from_name(s: &str) -> Option<SortKey> {
         "size" => SortKey::Size,
         _ => return None,
     })
+}
+
+/// Parse the fields of a `session.txt` `tab` line: view, sort, ascending,
+/// optional zoom, folder. Sessions written before wheel zoom existed have no
+/// zoom field, so both shapes are accepted (the old one keeps the default).
+fn parse_session_tab<'a>(fields: &'a [&'a str]) -> Option<(&'a str, &'a str, bool, u8, &'a str)> {
+    let (view, sort, asc, zoom, path) = match fields {
+        [view, sort, asc, path] => (*view, *sort, *asc, ZOOM_ICONS_DEFAULT, *path),
+        [view, sort, asc, zoom, path] => {
+            (*view, *sort, *asc, zoom.parse::<u8>().ok()?, *path)
+        }
+        _ => return None,
+    };
+    Some((view, sort, asc == "1", zoom, path))
 }
 
 /// Which theme color a hex field edits.
@@ -3367,6 +3381,81 @@ const TITLEBAR_H: f32 = 34.0;
 const TAB_H: f32 = 30.0;
 /// Fixed list-row height (so marquee selection can map y-coordinates to rows).
 const ROW_H: f32 = 24.0;
+/// Icons view zoom ladder, small → large: (cell width, icon size). Level 0 is
+/// List and level 4 is Gallery, so these are the levels 1..=3.
+const ICON_ZOOMS: [(f32, f32); 3] = [(84.0, 40.0), (108.0, 52.0), (148.0, 76.0)];
+/// Highest zoom level (see `zoom_level`): 0 List, 1..=3 Icons, 4 Gallery.
+const ZOOM_MAX: u8 = 4;
+/// Default Icons level, i.e. the size Shuffle has always used (cell 108).
+const ZOOM_ICONS_DEFAULT: u8 = 2;
+/// Wheel travel (in pixels) needed to cross one zoom level. Trackpad gestures
+/// arrive in many small deltas, mouse wheels in one big notch per click; a
+/// threshold plus "one level per event" keeps both from skipping levels.
+const ZOOM_STEP_PX: f32 = 24.0;
+
+/// Zoom level for a tab: 0 = List, 1..=3 = Icons small/medium/large, 4 =
+/// Gallery. Columns sits outside the ladder (its layout has no icon size to
+/// scale), so it maps to the first Icons step.
+fn zoom_level(view: ViewMode, zoom: u8) -> u8 {
+    match view {
+        ViewMode::List => 0,
+        ViewMode::Icons => zoom.clamp(1, ICON_ZOOMS.len() as u8),
+        ViewMode::Columns => 1,
+        ViewMode::Gallery => ZOOM_MAX,
+    }
+}
+
+/// Inverse of [`zoom_level`]: the tab settings that show a given level.
+fn view_for_zoom(level: u8) -> (ViewMode, u8) {
+    match level {
+        0 => (ViewMode::List, 0),
+        l if l >= ZOOM_MAX => (ViewMode::Gallery, ZOOM_MAX),
+        l => (ViewMode::Icons, l.clamp(1, ICON_ZOOMS.len() as u8)),
+    }
+}
+
+/// Cell width and icon size for a zoom level (Icons levels only).
+fn icon_zoom_metrics(level: u8) -> (f32, f32) {
+    let ix = (level.clamp(1, ICON_ZOOMS.len() as u8) - 1) as usize;
+    ICON_ZOOMS[ix]
+}
+
+/// Accumulates wheel travel so a burst of small deltas crosses exactly one
+/// level, and a single large notch cannot skip several.
+#[derive(Clone, Copy, Default)]
+struct ZoomWheel {
+    pending: f32,
+}
+
+impl ZoomWheel {
+    /// Feed one wheel delta (pixels, positive = scroll up); returns -1, 0 or 1
+    /// once the travel crosses a step in one direction.
+    fn push(&mut self, dy: f32) -> i8 {
+        if dy == 0.0 {
+            return 0;
+        }
+        // Reversing the gesture starts a fresh step: a trackpad's bounce must
+        // not "pay" for the opposite direction.
+        if self.pending != 0.0 && (dy > 0.0) != (self.pending > 0.0) {
+            self.pending = 0.0;
+        }
+        self.pending += dy;
+        if self.pending >= ZOOM_STEP_PX {
+            self.pending = 0.0;
+            1
+        } else if self.pending <= -ZOOM_STEP_PX {
+            self.pending = 0.0;
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Forget partial travel (e.g. after a zoom from the keyboard).
+    fn reset(&mut self) {
+        self.pending = 0.0;
+    }
+}
 /// Overlay scrollbar: stays solid this long after the last scroll…
 const SCROLLBAR_LINGER: f32 = 1.0;
 /// …then fades out over this long (seconds).
@@ -3807,7 +3896,7 @@ impl SortKey {
 }
 
 /// How items are displayed in a pane.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ViewMode {
     List,
     Icons,
@@ -3873,6 +3962,9 @@ struct Tab {
     sort_asc: bool,
     /// How items are displayed.
     view: ViewMode,
+    /// Icons view size (1..=3, an index into `ICON_ZOOMS`). Remembered per tab
+    /// so switching List ↔ Icons ↔ Gallery and back keeps the chosen size.
+    zoom: u8,
     /// Column view: the chain of folders selected, one per cascading column.
     col_chain: Vec<PathBuf>,
     /// Column view: which column currently has keyboard focus.
@@ -3937,6 +4029,7 @@ impl Tab {
             sort_key: SortKey::None,
             sort_asc: true,
             view: ViewMode::List,
+            zoom: ZOOM_ICONS_DEFAULT,
             col_chain: Vec::new(),
             col_active: 0,
             load_gen: 0,
@@ -4087,6 +4180,9 @@ struct Shuffle {
     /// starting width fraction and whether it's anchored to the right edge
     /// (i.e. the *left* pane was the one removed). Drives the grow animation.
     collapse_anim: Option<(f32, bool)>,
+    /// Partial wheel travel per pane, so Ctrl/⌘+wheel crosses zoom levels at a
+    /// steady pace instead of jumping on every event.
+    zoom_wheel: [ZoomWheel; 2],
     /// True while the scrollbar-fade repaint ticker task is alive.
     fade_ticker: bool,
     recents: Vec<PathBuf>,
@@ -4518,6 +4614,7 @@ impl Shuffle {
             divider_drag: None,
             split_epoch: 0,
             collapse_anim: None,
+            zoom_wheel: [ZoomWheel::default(); 2],
             fade_ticker: false,
             recents: read_path_list("recents.txt"),
             bookmarks: read_path_list("bookmarks.txt"),
@@ -5216,7 +5313,10 @@ impl Shuffle {
     /// Switch how a pane displays its items.
     fn set_view(&mut self, pane: usize, mode: ViewMode, cx: &mut Context<Self>) {
         self.active_pane = pane;
+        // `zoom` always holds the tab's Icons size, even in List/Gallery, so
+        // switching back to Icons restores the size the user last chose there.
         self.tab_mut(pane).view = mode;
+        self.zoom_wheel[pane.min(1)].reset();
         // Gallery needs a focused item + its preview to show something at once.
         if mode == ViewMode::Gallery {
             let sel = self.tab(pane).anchor.clone().or_else(|| {
@@ -5232,6 +5332,62 @@ impl Shuffle {
                 self.ensure_preview(p, true, cx);
             }
         }
+        cx.notify();
+    }
+
+    /// Ctrl/⌘ + wheel over a pane: one step along the zoom ladder per enough
+    /// accumulated travel (see `ZoomWheel`).
+    fn zoom_wheel(&mut self, pane: usize, dy: f32, cx: &mut Context<Self>) {
+        let step = self.zoom_wheel[pane.min(1)].push(dy);
+        if step != 0 {
+            self.zoom_step(pane, step, cx);
+        }
+    }
+
+    /// Move one level along List → Icons S/M/L → Gallery (Columns unwinds out
+    /// of the ladder), keeping the first visible entry in place.
+    fn zoom_step(&mut self, pane: usize, dir: i8, cx: &mut Context<Self>) {
+        let tab = self.tab(pane);
+        let cur = zoom_level(tab.view, tab.zoom);
+        let next = (i16::from(cur) + i16::from(dir)).clamp(0, i16::from(ZOOM_MAX)) as u8;
+        if next == cur {
+            self.zoom_wheel[pane.min(1)].reset();
+            return;
+        }
+        let first = self.first_visible_entry(pane);
+        let (mode, zoom) = view_for_zoom(next);
+        self.tab_mut(pane).zoom = zoom;
+        self.set_view(pane, mode, cx);
+        self.restore_top_entry(pane, first, cx);
+    }
+
+    /// Entry index of the top visible row in a pane (rows hold `icon_cols`
+    /// entries in Icons view, one entry otherwise).
+    fn first_visible_entry(&self, pane: usize) -> usize {
+        let (row, view) = {
+            let tab = self.tab(pane);
+            (
+                tab.scroll_handle.0.borrow().base_handle.logical_scroll_top().0,
+                tab.view,
+            )
+        };
+        let cols = if view == ViewMode::Icons { self.icon_cols(pane).max(1) } else { 1 };
+        row * cols
+    }
+
+    /// After a zoom changes the grid geometry, put `entry` back at the top of
+    /// the viewport so the user keeps looking at the same files.
+    fn restore_top_entry(&mut self, pane: usize, entry: usize, cx: &mut Context<Self>) {
+        let (view, empty) = {
+            let tab = self.tab(pane);
+            (tab.view, tab.entries.is_empty())
+        };
+        if empty || view == ViewMode::Gallery {
+            return;
+        }
+        let cols = if view == ViewMode::Icons { self.icon_cols(pane).max(1) } else { 1 };
+        let row = entry / cols;
+        self.tab(pane).scroll_handle.scroll_to_item_strict(row, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -5623,10 +5779,11 @@ impl Shuffle {
             out.push_str(&format!("pane\t{active}\n"));
             for (_, t) in locals {
                 out.push_str(&format!(
-                    "tab\t{}\t{}\t{}\t{}\n",
+                    "tab\t{}\t{}\t{}\t{}\t{}\n",
                     view_mode_key(t.view),
                     sort_key_name(t.sort_key),
                     u8::from(t.sort_asc),
+                    t.zoom.clamp(1, ICON_ZOOMS.len() as u8),
                     t.current_dir.to_string_lossy()
                 ));
             }
@@ -5659,7 +5816,7 @@ impl Shuffle {
         let mut panes: Vec<Pane> = Vec::new();
         let mut wanted_active: Vec<usize> = Vec::new();
         for line in text.lines() {
-            let f: Vec<&str> = line.splitn(5, '\t').collect();
+            let f: Vec<&str> = line.splitn(6, '\t').collect();
             match f.as_slice() {
                 ["ratio", v] => ratio = v.parse().unwrap_or(0.5),
                 ["active", v] => active_pane = v.parse().unwrap_or(0),
@@ -5672,7 +5829,10 @@ impl Shuffle {
                     panes.push(Pane { tabs: Vec::new(), active: 0, widths: ColumnWidths::default() });
                     wanted_active.push(v.parse().unwrap_or(0));
                 }
-                ["tab", view, sort, asc, path] => {
+                ["tab", rest @ ..] => {
+                    let Some((view, sort, asc, zoom, path)) = parse_session_tab(rest) else {
+                        continue;
+                    };
                     let dir = PathBuf::from(path);
                     let Some(p) = panes.last_mut() else { continue };
                     if !dir.is_dir() {
@@ -5682,8 +5842,9 @@ impl Shuffle {
                     t.view = view_mode_from_key(view).unwrap_or(t.view);
                     if let Some(k) = sort_key_from_name(sort) {
                         t.sort_key = k;
-                        t.sort_asc = *asc == "1";
+                        t.sort_asc = asc;
                     }
+                    t.zoom = zoom.clamp(1, ICON_ZOOMS.len() as u8);
                     p.tabs.push(t);
                 }
                 _ => {}
@@ -9760,7 +9921,12 @@ impl Shuffle {
     fn page_rows(&self, pane: usize) -> i32 {
         let st = self.tab(pane).scroll_handle.0.borrow();
         let h = f32::from(st.base_handle.bounds().size.height);
-        let per = if self.tab(pane).view == ViewMode::Icons { 108.0 } else { ROW_H };
+        let per = if self.tab(pane).view == ViewMode::Icons {
+            let (cell, _) = self.icon_metrics(pane);
+            cell
+        } else {
+            ROW_H
+        };
         let rows = ((h / per).floor() as i32 - 1).max(1);
         if self.tab(pane).view == ViewMode::Icons {
             rows * self.icon_cols(pane) as i32
@@ -12613,9 +12779,15 @@ impl Shuffle {
     // ----- keyboard arrow navigation -----
 
     /// Columns across the grid in Icons view (from the last measured width).
+    /// Cell width and icon size for this tab's Icons size (see `ICON_ZOOMS`).
+    fn icon_metrics(&self, pane: usize) -> (f32, f32) {
+        icon_zoom_metrics(self.tab(pane).zoom)
+    }
+
     fn icon_cols(&self, pane: usize) -> usize {
         let width = self.pane_list_width(pane).max(240.0);
-        ((width / 108.0).floor() as usize).max(1)
+        let (cell, _) = self.icon_metrics(pane);
+        ((width / cell).floor() as usize).max(1)
     }
 
     /// Move the selection with an arrow key. `dx`/`dy` are -1/0/1.
@@ -15654,7 +15826,7 @@ impl Shuffle {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(body)
+                    .child(WheelZoom::new(pane, cx.entity(), body))
                     .children(self.rename_error_pill(pane))
                     .child(self.render_filter_box(pane, cx)),
             )
@@ -16011,7 +16183,7 @@ impl Shuffle {
         let scroll = tab.scroll_handle.clone();
         let pane_dir = tab.current_dir.clone();
         let width = self.pane_list_width(pane).max(240.0);
-        let cell_w = 108.0_f32;
+        let (cell_w, icon_px) = self.icon_metrics(pane);
         let cols = ((width / cell_w).floor() as usize).max(1);
         let n = if tab.find_query.is_some() {
             tab.find_results.len()
@@ -16061,7 +16233,7 @@ impl Shuffle {
                                 let target = base_dir.join(&name);
                                 let selected = tab.selection.contains(&target);
                                 let ctx_active = this.is_ctx_target(&target);
-                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, cell_w, cx));
+                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, cell_w, icon_px, cx));
                             }
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
                         }
@@ -19183,6 +19355,7 @@ fn icon_cell(
     selected: bool,
     ctx_active: bool,
     cell_w: f32,
+    icon_px: f32,
     cx: &Context<Shuffle>,
 ) -> AnyElement {
     let t = theme();
@@ -19234,16 +19407,21 @@ fn icon_cell(
         )
         .child(
             div()
-                .h(px(56.0))
+                .h(px(icon_px + 4.0))
                 .flex()
                 .items_center()
-                .child(icon_element_sized(&target, is_dir, 52.0)),
+                .child(icon_element_sized(&target, is_dir, icon_px)),
         )
         .child(
+            // Centred under the icon, like Finder's icon view: left-aligned
+            // text made short names look scattered across the cell. The width
+            // is explicit so the ellipsis actually truncates (a percentage
+            // width measures against the content and clipped both ends).
             div()
-                .w_full()
+                .w(px(cell_w - 16.0))
                 .truncate()
-                .text_xs()
+                .text_center()
+                .text_size(px((icon_px * 0.21).clamp(10.5, 14.0)))
                 .text_color(rgb(if is_dir { t.accent } else { t.text }))
                 .child(name),
         )
@@ -19324,6 +19502,109 @@ fn column_row(
             }),
         )
         .into_any_element()
+}
+
+/// Wraps a pane body to intercept Ctrl/⌘ + wheel **before** the list's own
+/// scroll handler runs.
+///
+/// GPUI's fluent `on_scroll_wheel` only fires in the bubble phase, and a
+/// `uniform_list` applies its scroll in that same phase, before our listener
+/// gets a turn — so a normal listener would zoom only after the list had
+/// already moved. Registering a capture-phase listener from an element's paint
+/// is the supported way to run first; `stop_propagation` there keeps the wheel
+/// (and a trackpad's momentum) from reaching the list.
+///
+/// The element inlines its child's layout node instead of adding a wrapper, so
+/// the pane's flex sizing is untouched.
+struct WheelZoom {
+    pane: usize,
+    target: Entity<Shuffle>,
+    child: AnyElement,
+}
+
+impl WheelZoom {
+    fn new(pane: usize, target: Entity<Shuffle>, child: AnyElement) -> Self {
+        Self { pane, target, child }
+    }
+}
+
+impl IntoElement for WheelZoom {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for WheelZoom {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = self.child.request_layout(window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<gpui::Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<gpui::Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+        let pane = self.pane;
+        let target = self.target.clone();
+        window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) {
+                return;
+            }
+            // Ctrl (Windows habit) and ⌘ (macOS habit) both zoom; plain wheel
+            // keeps scrolling, and the scrollbars never see this event.
+            if !(ev.modifiers.control || ev.modifiers.platform) {
+                return;
+            }
+            let dy = match ev.delta {
+                // Mouse wheels report whole lines: one notch = one step.
+                ScrollDelta::Lines(p) => p.y * ZOOM_STEP_PX,
+                ScrollDelta::Pixels(p) => f32::from(p.y),
+            };
+            if dy == 0.0 {
+                return;
+            }
+            target.update(cx, |this, cx| this.zoom_wheel(pane, dy, cx));
+            cx.stop_propagation();
+        });
+    }
 }
 
 /// A human-readable kind label for a file (e.g. "Microsoft Excel", "DWG File").
@@ -24423,6 +24704,11 @@ fn home_dir() -> PathBuf {
 }
 
 fn config_dir() -> Option<PathBuf> {
+    // Test builds point this at their own folder so they can't rewrite the
+    // installed app's session, keymap and preferences.
+    if let Some(dir) = std::env::var_os("SHUFFLE_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Library/Application Support/Shuffle"))
 }
@@ -26719,6 +27005,91 @@ mod tests {
         // Never enough to lift a path-only match over a name match.
         let index = test_index(&[("b/notes/x.txt", false), ("a/notes.txt", false)]);
         assert_eq!(index.search("notes", 1, &f)[0].path, PathBuf::from("/u/a/notes.txt"));
+    }
+
+
+    // ----- wheel zoom -----
+
+    #[test]
+    fn zoom_ladder_maps_levels_to_modes() {
+        // List at the bottom, Gallery at the top, Icons in between.
+        assert_eq!(zoom_level(ViewMode::List, 2), 0);
+        assert_eq!(zoom_level(ViewMode::Icons, 1), 1);
+        assert_eq!(zoom_level(ViewMode::Icons, 2), 2);
+        assert_eq!(zoom_level(ViewMode::Icons, 3), 3);
+        assert_eq!(zoom_level(ViewMode::Gallery, 2), ZOOM_MAX);
+        // Columns is outside the ladder: it unwinds to the first Icons step.
+        assert_eq!(zoom_level(ViewMode::Columns, 2), 1);
+
+        assert_eq!(view_for_zoom(0), (ViewMode::List, 0));
+        assert_eq!(view_for_zoom(2), (ViewMode::Icons, 2));
+        assert_eq!(view_for_zoom(ZOOM_MAX), (ViewMode::Gallery, ZOOM_MAX));
+    }
+
+    #[test]
+    fn zoom_levels_round_trip_and_clamp() {
+        for level in 0..=ZOOM_MAX {
+            let (mode, zoom) = view_for_zoom(level);
+            assert_eq!(zoom_level(mode, zoom), level, "level {level}");
+            assert!(zoom <= ZOOM_MAX);
+        }
+        // Out-of-range icon sizes clamp instead of panicking.
+        let (cell, icon) = icon_zoom_metrics(0);
+        assert_eq!((cell, icon), ICON_ZOOMS[0]);
+        let (cell, icon) = icon_zoom_metrics(99);
+        assert_eq!((cell, icon), ICON_ZOOMS[2]);
+        // The default keeps the historical grid (cell 108, icon 52).
+        assert_eq!(icon_zoom_metrics(ZOOM_ICONS_DEFAULT), (108.0, 52.0));
+    }
+
+    #[test]
+    fn wheel_accumulates_small_deltas_into_one_step() {
+        let mut w = ZoomWheel::default();
+        // Trackpad: many tiny deltas, no step until the threshold.
+        assert_eq!(w.push(8.0), 0);
+        assert_eq!(w.push(8.0), 0);
+        assert_eq!(w.push(ZOOM_STEP_PX - 16.0), 1);
+        // After a step the travel resets, so the next gesture starts clean.
+        assert_eq!(w.push(8.0), 0);
+    }
+
+    #[test]
+    fn wheel_never_skips_a_level_per_event() {
+        let mut w = ZoomWheel::default();
+        // A fast flick or one big notch: exactly one level, no jump.
+        assert_eq!(w.push(ZOOM_STEP_PX * 10.0), 1);
+        assert_eq!(w.push(-(ZOOM_STEP_PX * 10.0)), -1);
+        // Zero travel (e.g. horizontal-only swipe) does nothing.
+        assert_eq!(w.push(0.0), 0);
+    }
+
+    #[test]
+    fn wheel_reversal_starts_a_fresh_step() {
+        let mut w = ZoomWheel::default();
+        assert_eq!(w.push(ZOOM_STEP_PX * 0.8), 0);
+        // Bounce back the other way: the 0.8 step must not count.
+        assert_eq!(w.push(-(ZOOM_STEP_PX * 0.5)), 0);
+        assert_eq!(w.push(-(ZOOM_STEP_PX * 0.5)), -1);
+        w.reset();
+        assert_eq!(w.push(ZOOM_STEP_PX * 0.9), 0);
+    }
+
+    #[test]
+    fn session_tab_lines_keep_zoom_and_accept_old_format() {
+        // Current format: view, sort, asc, zoom, path.
+        let (view, sort, asc, zoom, path) =
+            parse_session_tab(&["icons", "name", "1", "3", "/tmp/x"]).unwrap();
+        assert_eq!((view, sort, asc, zoom, path), ("icons", "name", true, 3, "/tmp/x"));
+
+        // Sessions written before wheel zoom: no zoom field, default size.
+        let (view, _, asc, zoom, path) =
+            parse_session_tab(&["list", "modified", "0", "/tmp/x"]).unwrap();
+        assert_eq!((view, asc, zoom, path), ("list", false, ZOOM_ICONS_DEFAULT, "/tmp/x"));
+
+        // Malformed lines are skipped rather than guessed.
+        assert!(parse_session_tab(&["icons", "name", "1", "huge", "/tmp/x"]).is_none());
+        assert!(parse_session_tab(&["icons"]).is_none());
+        assert!(parse_session_tab(&[]).is_none());
     }
 
     #[test]
