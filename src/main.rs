@@ -364,6 +364,13 @@ struct Prefs {
     palette_history: bool,
     /// Enable custom sidebar "groups" of files/folders.
     groups_enabled: bool,
+    /// Colour of the sidebar's navigation icons, 0 = follow the accent.
+    sidebar_icon: u32,
+    /// Typeface for the labels under the Icons grid: 0 system, 1 mono,
+    /// 2 serif, 3 rounded.
+    icon_label_font: u8,
+    /// Size of those labels, in percent of the zoom-derived size.
+    icon_label_scale: u8,
     /// Show the always-on "Filter" pill in the bottom-right (/ still works).
     show_filter_button: bool,
     /// Show a live frame-rate meter in the top-right (debug; costs some CPU).
@@ -407,6 +414,9 @@ impl Default for Prefs {
             recent_limit: 3,
             palette_history: false,
             groups_enabled: false,
+            sidebar_icon: 0,
+            icon_label_font: 0,
+            icon_label_scale: 100,
             show_filter_button: true,
             show_fps: false,
             script_actions: false,
@@ -441,6 +451,9 @@ thread_local! {
         recent_limit: 3,
         palette_history: false,
         groups_enabled: false,
+        sidebar_icon: 0,
+        icon_label_font: 0,
+        icon_label_scale: 100,
         show_filter_button: true,
         show_fps: false,
         script_actions: false,
@@ -1313,6 +1326,7 @@ enum ColorTarget {
     Hover,
     MenuBg,
     MenuText,
+    SidebarIcon,
 }
 
 /// The Settings window: a tabbed customization surface.
@@ -1347,7 +1361,7 @@ fn tab_sections(tab: usize) -> &'static [&'static str] {
             "Software Update",
             "Developer",
         ],
-        2 => &["Theme", "Colors", "Menu", "App Icon", "Icon Pack", "Thumbnails"],
+        2 => &["Theme", "Colors", "File labels", "Menu", "App Icon", "Icon Pack", "Thumbnails"],
         _ => &[],
     }
 }
@@ -1497,6 +1511,11 @@ impl Settings {
                                 nm.bg = c;
                                 nm.custom = true;
                                 apply_menu_style(nm, cx);
+                            }
+                            ColorTarget::SidebarIcon => {
+                                let mut np = prefs();
+                                np.sidebar_icon = c;
+                                apply_prefs(np, cx);
                             }
                             ColorTarget::MenuText => {
                                 let mut nm = menu_style();
@@ -2691,6 +2710,41 @@ impl Settings {
                         self.color_row("hover", t.hover, |t, c| t.hover = c, cx).into_any_element(),
                         self.hex_field(ColorTarget::Hover, t.hover, cx).into_any_element(),
                     ),
+                    color_block(
+                        "Sidebar icons",
+                        "The symbols beside Favorites, disks and servers. 000000 keeps the theme accent.",
+                        ColorTarget::SidebarIcon,
+                        prefs().sidebar_icon,
+                        self.pref_color_row("navicon", prefs().sidebar_icon, cx).into_any_element(),
+                        self.hex_field(ColorTarget::SidebarIcon, prefs().sidebar_icon, cx)
+                            .into_any_element(),
+                    ),
+                ],
+            ),
+            settings_section(
+                "File labels",
+                Some("The name under each folder and file in the Icons view."),
+                vec![
+                    self.label_font_row(cx).into_any_element(),
+                    stepper_row(
+                        "st-label-size",
+                        "Label size",
+                        "Scales with the icon size; nudge it here for smaller or larger names.",
+                        format!("{}%", prefs().icon_label_scale),
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.icon_label_scale = np.icon_label_scale.saturating_sub(10).clamp(80, 130);
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.icon_label_scale = (np.icon_label_scale + 10).clamp(80, 130);
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
                 ],
             ),
             settings_section(
@@ -2750,6 +2804,18 @@ impl Settings {
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             let mut m = menu_style();
                             m.font_px = (m.font_px + 1.0).min(24.0);
+                            apply_menu_style(m, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    reset_button(
+                        "menu-follow-theme",
+                        "Use theme colors",
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut m = menu_style();
+                            m.custom = false;
+                            m.follow_theme(&theme());
                             apply_menu_style(m, cx);
                             cx.notify();
                         }),
@@ -2873,6 +2939,93 @@ impl Settings {
                         let mut nt = theme();
                         set(&mut nt, c);
                         apply_theme(nt, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        div().flex().flex_wrap().gap_1().children(swatches)
+    }
+
+    /// Typeface chips for the labels under the Icons grid.
+    fn label_font_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let current = prefs().icon_label_font as usize;
+        let mut chips: Vec<AnyElement> = Vec::new();
+        for (i, name) in ["System", "Mono", "Serif", "Rounded"].iter().enumerate() {
+            let on = i == current;
+            chips.push(
+                div()
+                    .id(("label-font", i))
+                    .flex_none()
+                    .px_2p5()
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .when(on, |d| d.bg(rgb(mix(t.accent, t.bg, 0.20))).text_color(rgb(t.text)))
+                    .when(!on, |d| {
+                        d.bg(rgb(t.surface))
+                            .text_color(rgb(t.text_muted))
+                            .hover(|s| s.bg(rgb(t.hover)))
+                    })
+                    .child(name.to_string())
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let mut np = prefs();
+                        np.icon_label_font = i as u8;
+                        apply_prefs(np, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(rgb(t.text)).child("Typeface"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(t.text_muted))
+                            .child("Applies to the labels in the Icons view."),
+                    ),
+            )
+            .child(div().flex_none().flex().items_center().gap_1().children(chips))
+    }
+
+    /// Like [`color_row`] but writes a preference (the sidebar icon colour).
+    fn pref_color_row(&self, tag: &'static str, current: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let mut swatches: Vec<AnyElement> = Vec::new();
+        for c in palette_colors() {
+            let selected = c == current;
+            swatches.push(
+                div()
+                    .id((tag, c as usize))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(c))
+                    .border_2()
+                    .border_color(if selected { rgb(t.accent) } else { rgb(t.border) })
+                    .hover(|s| s.border_color(rgb(t.accent)))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let mut np = prefs();
+                        np.sidebar_icon = c;
+                        apply_prefs(np, cx);
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -3858,7 +4011,7 @@ fn menu_layout(win: (f32, f32), at: (f32, f32), nodes: &[MenuNode], open_sub: Op
 }
 
 /// Context-menu row height (fixed so flyout alignment is deterministic).
-const MENU_ROW_H: f32 = 26.0;
+const MENU_ROW_H: f32 = 28.0;
 
 fn mi(
     label: impl Into<String>,
@@ -8310,30 +8463,33 @@ impl Shuffle {
     /// `Some(j)` for the j-th row of the open flyout under root index `root`.
     fn menu_row(&self, node: &MenuNode, selected: bool, root: usize, sub: Option<usize>, cx: &Context<Self>) -> AnyElement {
         let t = theme();
+        let ms_local = menu_style();
+        let menu_bg = ms_local.bg;
+        let menu_fg = menu_text_color(&ms_local);
         // Unique per (root, sub) — flyouts never exceed 1023 rows.
         let idx = root * 1024 + sub.map_or(0, |j| j + 1);
         match node {
             MenuNode::Sep => div()
-                .my_1()
-                .mx_2()
+                .my_1p5()
+                .mx_2p5()
                 .h(px(1.0))
-                .bg(rgb(t.border_strong))
+                .bg(rgb(mix(menu_fg, menu_bg, 0.14)))
                 .into_any_element(),
             MenuNode::Disabled(text) => div()
                 .h(px(MENU_ROW_H))
-                .mx_1()
-                .px_2()
+                .mx_1p5()
+                .px_2p5()
                 .flex()
                 .items_center()
-                .text_color(rgb(t.text_dim))
+                .text_color(rgb(mix(menu_fg, menu_bg, 0.45)))
                 .child(text.clone())
                 .into_any_element(),
             MenuNode::Item { label, hint, dot, checked, danger, .. } => {
                 let mut row = div()
                     .id(("cmrow", idx))
                     .h(px(MENU_ROW_H))
-                    .mx_1()
-                    .px_2()
+                    .mx_1p5()
+                    .px_2p5()
                     .rounded_md()
                     .flex()
                     .items_center()
@@ -8350,32 +8506,36 @@ impl Shuffle {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.menu_invoke(root, sub, window, cx);
                     }));
+                // The hovered row is picked out in the theme accent, the way
+                // macOS menus highlight, instead of a flat "selected" grey.
                 if selected {
-                    row = row.bg(rgb(t.selected));
+                    row = row
+                        .bg(rgb(mix(t.accent, menu_bg, 0.22)))
+                        .text_color(rgb(t.text));
                 }
                 if let Some(c) = *dot {
                     row = row.child(div().flex_none().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(c)));
                 }
                 if *checked {
-                    row = row.child(div().flex_none().text_color(rgb(t.text_dim)).child("✓"));
+                    row = row.child(div().flex_none().text_color(rgb(t.accent)).child("✓"));
                 }
                 row = row.child(
                     div()
                         .flex_1()
                         .overflow_hidden()
-                        .when(*danger, |d| d.text_color(rgb(0xff5f57)))
+                        .when(*danger, |d| d.text_color(rgb(menu_danger(menu_bg))))
                         .child(label.clone()),
                 );
                 if let Some(h) = hint {
-                    row = row.child(div().flex_none().text_color(rgb(t.text_dim)).child(*h));
+                    row = row.child(div().flex_none().text_color(rgb(mix(menu_fg, menu_bg, 0.5))).child(*h));
                 }
                 row.into_any_element()
             }
             MenuNode::Sub { label, .. } => div()
                 .id(("cmrow", idx))
                 .h(px(MENU_ROW_H))
-                .mx_1()
-                .px_2()
+                .mx_1p5()
+                .px_2p5()
                 .rounded_md()
                 .flex()
                 .items_center()
@@ -8401,14 +8561,16 @@ impl Shuffle {
         let ms = menu_style();
         let panel = move |rows: Vec<AnyElement>| {
             div()
-                .min_w(px(210.0))
-                .py_1()
+                .min_w(px(220.0))
+                .py_1p5()
                 .bg(ms.bg_rgba())
-                .text_color(rgb(ms.text))
+                .text_color(rgb(menu_text_color(&ms)))
                 .text_size(px(ms.font_px))
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
-                .border_color(rgb(theme().border_strong))
+                // The rim and the dividers are derived from the menu's own
+                // colours, so a custom menu stays coherent with its text.
+                .border_color(rgb(mix(ms.text, ms.bg, 0.16)))
                 .shadow_lg()
                 // Clicks inside the menu shouldn't close it via the backdrop.
                 .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| cx.stop_propagation())
@@ -20051,8 +20213,9 @@ fn icon_cell(
                 .w(px(cell_w - 16.0))
                 .truncate()
                 .text_center()
-                .text_size(px((icon_px * 0.21).clamp(10.5, 15.0)))
+                .text_size(px(icon_label_px(icon_px)))
                 .text_color(rgb(if is_dir { t.accent } else { t.text }))
+                .when_some(icon_label_font(), |d, family| d.font_family(family))
                 .child(name),
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -21874,12 +22037,52 @@ fn nav_symbol(icon: NavIcon) -> &'static str {
 /// row's background.
 fn sidebar_icon_color(t: &Theme, active: bool) -> u32 {
     let bg = if active { t.surface } else { t.sidebar };
-    if contrast(t.accent, bg) >= 3.0 {
-        t.accent
+    let chosen = prefs().sidebar_icon;
+    let accent = if chosen != 0 { chosen } else { t.accent };
+    if contrast(accent, bg) >= 3.0 {
+        accent
     } else if contrast(t.text, bg) >= 3.0 {
         t.text
     } else {
         t.text_muted
+    }
+}
+
+/// Typeface for the labels under the Icons grid, from the user's preference.
+fn icon_label_font() -> Option<&'static str> {
+    match prefs().icon_label_font {
+        1 => Some("SF Mono"),
+        2 => Some("New York"),
+        3 => Some("Helvetica Neue"),
+        _ => None,
+    }
+}
+
+/// Size of those labels. They scale with the icon zoom unless the user asked
+/// for a smaller or larger text.
+fn icon_label_px(icon_px: f32) -> f32 {
+    let base = (icon_px * 0.21).clamp(10.5, 15.0);
+    base * (f32::from(prefs().icon_label_scale.clamp(80, 130)) / 100.0)
+}
+
+/// Text colour for menu rows. A custom "letter" colour is honoured, unless it
+/// sits too close to the menu background to read — a menu must stay usable, so
+/// the theme text takes over in that case.
+fn menu_text_color(ms: &MenuStyle) -> u32 {
+    if contrast(ms.text, ms.bg) >= 3.0 {
+        ms.text
+    } else {
+        theme().text
+    }
+}
+
+/// Red for the destructive entries in a menu, chosen to read against the menu
+/// background rather than hard-coded for one theme.
+fn menu_danger(menu_bg: u32) -> u32 {
+    if luminance(menu_bg) < 0.4 {
+        0xff6b63
+    } else {
+        0xd70015
     }
 }
 
@@ -26613,8 +26816,9 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\n",
-            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
+            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
+            p.sidebar_icon, p.icon_label_font, p.icon_label_scale
         );
         let _ = fs::write(&file, body);
     }
@@ -26768,6 +26972,13 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         }
         "palette_history" => p.palette_history = on,
         "groups_enabled" => p.groups_enabled = on,
+        "sidebar_icon" => {
+            p.sidebar_icon = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
+        }
+        "icon_label_font" => p.icon_label_font = v.parse::<u8>().unwrap_or(0).min(3),
+        "icon_label_scale" => {
+            p.icon_label_scale = v.parse::<u32>().unwrap_or(100).clamp(80, 130) as u8;
+        }
         "show_filter_button" => p.show_filter_button = on,
         "show_fps" => p.show_fps = on,
         "script_actions" => p.script_actions = on,
@@ -29248,6 +29459,91 @@ mod tests {
             );
             assert!(contrast(disabled, t.bg) > 1.2, "{name}: disabled glyph vanished");
         }
+    }
+
+    #[test]
+    fn sidebar_icon_colour_can_be_chosen() {
+        let t = PRESETS[0].1;
+        // Default: the theme accent.
+        let mut p = Prefs::default();
+        set_active_prefs(p);
+        assert_eq!(sidebar_icon_color(&t, false), t.accent);
+        // A colour with enough contrast is used as-is...
+        p.sidebar_icon = 0xff8800;
+        set_active_prefs(p);
+        assert_eq!(sidebar_icon_color(&t, false), 0xff8800);
+        // ...and one that would vanish on the sidebar falls back to the text.
+        p.sidebar_icon = t.sidebar;
+        set_active_prefs(p);
+        let fallback = sidebar_icon_color(&t, false);
+        assert_ne!(fallback, t.sidebar, "an invisible icon colour must not be used");
+        assert!(contrast(fallback, t.sidebar) >= 3.0);
+        set_active_prefs(Prefs::default());
+    }
+
+    #[test]
+    fn an_illegible_custom_menu_text_falls_back_to_the_theme() {
+        // The case that prompted this: black text stored for a dark menu.
+        let mut ms = MenuStyle { bg: 0x3c3c3c, text: 0x000000, opacity: 100, font_px: 14.0, custom: true };
+        let shown = menu_text_color(&ms);
+        assert!(contrast(shown, ms.bg) >= 3.0, "a menu must stay readable");
+        assert_eq!(shown, theme().text);
+        // A readable custom pair is kept as chosen.
+        ms.text = 0xffffff;
+        assert_eq!(menu_text_color(&ms), 0xffffff);
+    }
+
+    #[test]
+    fn menu_danger_stays_red_on_light_and_dark_menus() {
+        for bg in [0x1e1e22u32, 0x3c3c3c, 0xffffff, 0xf2f2f2] {
+            let red = menu_danger(bg);
+            assert!(contrast(red, bg) >= 3.0, "{red:06x} on {bg:06x}");
+        }
+    }
+
+    #[test]
+    fn icon_label_font_and_size_follow_the_preference() {
+        let mut p = Prefs::default();
+        set_active_prefs(p);
+        assert_eq!(icon_label_font(), None, "system font by default");
+        assert!((icon_label_px(76.0) - 15.0).abs() < 0.01, "zoom-derived size");
+
+        p.icon_label_font = 1;
+        set_active_prefs(p);
+        assert_eq!(icon_label_font(), Some("SF Mono"));
+        p.icon_label_font = 2;
+        set_active_prefs(p);
+        assert_eq!(icon_label_font(), Some("New York"));
+        p.icon_label_font = 3;
+        set_active_prefs(p);
+        assert_eq!(icon_label_font(), Some("Helvetica Neue"));
+
+        // The scale is a percentage of that derived size, clamped to a sane range.
+        p.icon_label_font = 0;
+        p.icon_label_scale = 120;
+        set_active_prefs(p);
+        assert!((icon_label_px(76.0) - 18.0).abs() < 0.01);
+        let mut q = Prefs::default();
+        apply_pref_line(&mut q, "icon_label_scale", "400");
+        assert_eq!(q.icon_label_scale, 130, "runaway scales are clamped");
+        set_active_prefs(Prefs::default());
+    }
+
+    #[test]
+    fn new_preferences_round_trip_through_the_parser() {
+        let mut p = Prefs::default();
+        apply_pref_line(&mut p, "sidebar_icon", "ff8800");
+        apply_pref_line(&mut p, "icon_label_font", "2");
+        apply_pref_line(&mut p, "icon_label_scale", "90");
+        assert_eq!(p.sidebar_icon, 0xff8800);
+        assert_eq!(p.icon_label_font, 2);
+        assert_eq!(p.icon_label_scale, 90);
+        // A file written before these existed keeps the defaults.
+        let mut legacy = Prefs::default();
+        apply_pref_line(&mut legacy, "thumbs", "true");
+        assert_eq!(legacy.sidebar_icon, 0);
+        assert_eq!(legacy.icon_label_font, 0);
+        assert_eq!(legacy.icon_label_scale, 100);
     }
 
     #[test]
