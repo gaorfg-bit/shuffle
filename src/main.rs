@@ -19413,10 +19413,15 @@ fn icon_cell(
                 .child(icon_element_sized(&target, is_dir, icon_px)),
         )
         .child(
+            // Centred under the icon, like Finder's icon view: left-aligned
+            // text made short names look scattered across the cell. The width
+            // is explicit so the ellipsis actually truncates (a percentage
+            // width measures against the content and clipped both ends).
             div()
-                .w_full()
+                .w(px(cell_w - 16.0))
                 .truncate()
-                .text_xs()
+                .text_center()
+                .text_size(px((icon_px * 0.21).clamp(10.5, 14.0)))
                 .text_color(rgb(if is_dir { t.accent } else { t.text }))
                 .child(name),
         )
