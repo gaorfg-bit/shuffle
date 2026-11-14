@@ -3420,6 +3420,23 @@ fn icon_zoom_metrics(level: u8) -> (f32, f32) {
     ICON_ZOOMS[ix]
 }
 
+/// First row a `uniform_list` shows for a vertical scroll `offset_y`
+/// (negative once scrolled down), given the content height it measured last
+/// frame and its row count. Mirrors GPUI's own
+/// `floor(-(offset + padding) / row_height)`; returns the top row when the
+/// list has not been measured yet.
+fn uniform_top_row(offset_y: f32, content_height: f32, rows: usize) -> usize {
+    if rows == 0 || content_height <= 0.0 {
+        return 0;
+    }
+    let row_h = content_height / rows as f32;
+    if !(row_h > 0.0) {
+        return 0;
+    }
+    let scrolled = (-offset_y).max(0.0);
+    ((scrolled / row_h).floor() as usize).min(rows - 1)
+}
+
 /// Accumulates wheel travel so a burst of small deltas crosses exactly one
 /// level, and a single large notch cannot skip several.
 #[derive(Clone, Copy, Default)]
@@ -5361,18 +5378,61 @@ impl Shuffle {
         self.restore_top_entry(pane, first, cx);
     }
 
+    /// Whether a pane's List view starts with a ".." row (it is a list item of
+    /// its own, so display indices and list indices differ by one).
+    fn has_parent_row(&self, pane: usize) -> bool {
+        let tab = self.tab(pane);
+        tab.view == ViewMode::List
+            && tab.find_query.is_none()
+            && prefs().show_parent
+            && tab.current_dir.parent().is_some()
+    }
+
+    /// Rows a pane's uniform list holds (the ".." row included in List view).
+    fn uniform_row_count(&self, pane: usize) -> usize {
+        let tab = self.tab(pane);
+        let shown = if tab.find_query.is_some() { tab.find_results.len() } else { tab.entries.len() };
+        match tab.view {
+            ViewMode::Icons => shown.div_ceil(self.icon_cols(pane).max(1)),
+            ViewMode::List => shown + usize::from(self.has_parent_row(pane)),
+            _ => 0,
+        }
+    }
+
+    /// Row `uniform_list` currently shows at the top of a pane.
+    ///
+    /// The list is scrolled by pixels and lays its rows out itself, so the
+    /// generic `ScrollHandle` never learns the child bounds it would need for
+    /// `logical_scroll_top()` (that call always returns 0 here). The row comes
+    /// from the pixel offset and the row height the list measured last frame.
+    fn first_visible_row(&self, pane: usize) -> usize {
+        let tab = self.tab(pane);
+        if tab.view != ViewMode::List && tab.view != ViewMode::Icons {
+            return 0;
+        }
+        let rows = self.uniform_row_count(pane);
+        let state = tab.scroll_handle.0.borrow();
+        if state.y_flipped {
+            return 0;
+        }
+        let offset_y = f32::from(state.base_handle.offset().y);
+        let content_h = state
+            .last_item_size
+            .map(|s| f32::from(s.contents.height))
+            .unwrap_or(0.0);
+        uniform_top_row(offset_y, content_h, rows)
+    }
+
     /// Entry index of the top visible row in a pane (rows hold `icon_cols`
     /// entries in Icons view, one entry otherwise).
     fn first_visible_entry(&self, pane: usize) -> usize {
-        let (row, view) = {
-            let tab = self.tab(pane);
-            (
-                tab.scroll_handle.0.borrow().base_handle.logical_scroll_top().0,
-                tab.view,
-            )
-        };
+        let view = self.tab(pane).view;
+        let row = self.first_visible_row(pane);
+        // The ".." row is not an entry: skip it when counting entries.
+        let leading = usize::from(self.has_parent_row(pane));
+        let entry = row.saturating_sub(leading);
         let cols = if view == ViewMode::Icons { self.icon_cols(pane).max(1) } else { 1 };
-        row * cols
+        entry * cols
     }
 
     /// After a zoom changes the grid geometry, put `entry` back at the top of
@@ -5386,7 +5446,8 @@ impl Shuffle {
             return;
         }
         let cols = if view == ViewMode::Icons { self.icon_cols(pane).max(1) } else { 1 };
-        let row = entry / cols;
+        // `entry` is a display index; the list may start with the ".." row.
+        let row = entry / cols + usize::from(self.has_parent_row(pane));
         self.tab(pane).scroll_handle.scroll_to_item_strict(row, ScrollStrategy::Top);
         cx.notify();
     }
@@ -27072,6 +27133,47 @@ mod tests {
         assert_eq!(w.push(-(ZOOM_STEP_PX * 0.5)), -1);
         w.reset();
         assert_eq!(w.push(ZOOM_STEP_PX * 0.9), 0);
+    }
+
+    #[test]
+    fn zoom_anchor_reads_the_scroll_offset_not_child_bounds() {
+        // A uniform list scrolls by pixels and fills none of the child bounds
+        // `ScrollHandle::logical_scroll_top()` relies on, so that call returns
+        // 0 at any depth — the old anchor. The row has to come from the offset
+        // and the measured row height instead.
+        let handle = UniformListScrollHandle::new();
+        {
+            let mut state = handle.0.borrow_mut();
+            state.base_handle.set_offset(point(px(0.0), px(-2000.0)));
+            state.last_item_size = Some(gpui::ItemSize {
+                item: size(px(400.0), px(600.0)),
+                contents: size(px(400.0), px(2400.0)),
+            });
+        }
+        let state = handle.0.borrow();
+        assert_eq!(state.base_handle.logical_scroll_top().0, 0, "the old API is blind here");
+        let item_size = state.last_item_size.unwrap();
+        let row = uniform_top_row(
+            f32::from(state.base_handle.offset().y),
+            f32::from(item_size.contents.height),
+            100,
+        );
+        assert_eq!(row, 83, "2000 px down over 100 × 24 px rows");
+    }
+
+    #[test]
+    fn uniform_top_row_edges() {
+        // At the top, and scrolled up past it by an overscroll bounce.
+        assert_eq!(uniform_top_row(0.0, 2400.0, 100), 0);
+        assert_eq!(uniform_top_row(120.0, 2400.0, 100), 0);
+        // Partially scrolled: the row straddling the top edge is the anchor.
+        assert_eq!(uniform_top_row(-60.0, 2400.0, 100), 2);
+        // Last row, and an offset past the content (clamped, never panics).
+        assert_eq!(uniform_top_row(-2388.0, 2400.0, 100), 99);
+        assert_eq!(uniform_top_row(-9999.0, 2400.0, 100), 99);
+        // No layout yet, or an empty list: stay at the top.
+        assert_eq!(uniform_top_row(-500.0, 0.0, 100), 0);
+        assert_eq!(uniform_top_row(-500.0, 2400.0, 0), 0);
     }
 
     #[test]
