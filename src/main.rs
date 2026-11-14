@@ -3487,8 +3487,12 @@ const SIDEBAR_COLLAPSED_W: f32 = 52.0;
 /// Height of the custom titlebar strip (the OS titlebar is transparent, so this
 /// colored bar sits behind the traffic lights).
 const TITLEBAR_H: f32 = 34.0;
-/// Tab strip row height.
-const TAB_H: f32 = 30.0;
+/// Tab strip row height: it doubles as the window's title band, so the tabs sit
+/// on the same line as the traffic lights (Finder-style), with no second bar.
+const TAB_H: f32 = 34.0;
+/// Room the traffic lights need at the top left. A collapsed sidebar is
+/// narrower than this, so the first tab strip steps right to clear them.
+const TRAFFIC_LIGHTS_W: f32 = 78.0;
 /// Fixed list-row height (so marquee selection can map y-coordinates to rows).
 const ROW_H: f32 = 24.0;
 /// Icons view zoom ladder, small → large: (cell width, icon size). Level 0 is
@@ -14980,30 +14984,51 @@ impl Shuffle {
         let mut key = 0usize;
 
         // --- Collapse / expand toggle (always present) ---
-        let chevron = if collapsed { "»" } else { "«" };
+        // The band above the sidebar is the window's title zone: the traffic
+        // lights sit on it and dragging its empty part moves the window, the
+        // way Finder's toolbar does. The collapse toggle lives inside it.
         items.push(
             div()
-                .id("sidebar-toggle")
+                .id("titlebar-drag")
+                .flex_none()
+                .w_full()
+                .h(px(TAB_H))
                 .flex()
                 .items_center()
                 .when(collapsed, |d| d.justify_center())
                 .when(!collapsed, |d| d.justify_end())
                 .px_2()
-                .pt_2()
-                .pb_1()
-                .cursor_pointer()
-                .text_color(rgb(theme().text_dim))
-                .hover(|s| s.text_color(rgb(theme().text)))
-                .child(chevron)
-                .tooltip(tip(if collapsed { "Expand sidebar" } else { "Collapse sidebar" }))
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    let mut np = prefs();
-                    np.sidebar_collapsed = !np.sidebar_collapsed;
-                    apply_prefs(np, cx);
-                    cx.notify();
-                }))
+                .when(!collapsed, |d| d.cursor_default())
+                // The rule under the title band runs from the sidebar to the
+                // window edge, like the one under Finder's toolbar.
+                .border_b_1()
+                .border_color(rgb(theme().border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, ev: &MouseDownEvent, window, _| {
+                        if ev.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }),
+                )
+                .when(!collapsed, |d| d.child(sidebar_toggle(false, cx)))
                 .into_any_element(),
         );
+        // The rail is narrower than the traffic lights, so its toggle would sit
+        // underneath them: keep it just below the title band instead.
+        if collapsed {
+            items.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_1()
+                    .child(sidebar_toggle(true, cx))
+                    .into_any_element(),
+            );
+        }
 
         // --- Favorites (Applications, Documents, …) ---
         if self.begin_section(&mut items, "FAVORITES", collapsed, cx) {
@@ -15311,7 +15336,11 @@ impl Shuffle {
             .gap_1()
             .px_2()
             .py_1()
-            .min_w_0()
+            // The bar takes the pane's width (not its content's): with a long
+            // breadcrumb in a split pane, a content-sized bar pushed the
+            // toolbar buttons past the pane edge, where they were clipped.
+            .w_full()
+            .min_w(px(0.0))
             .overflow_hidden()
             .border_b_1()
             .border_color(rgb(theme().border))
@@ -15327,15 +15356,17 @@ impl Shuffle {
                     cx.stop_propagation();
                 }),
             )
-            .child(nav_arrow(
+            .child(nav_button(
                 ("nav-back", pane),
-                "‹",
+                "chevron.left",
+                "Back (⌘[)",
                 can_back,
                 cx.listener(move |this, _, _, cx| this.go_back(pane, cx)),
             ))
-            .child(nav_arrow(
+            .child(nav_button(
                 ("nav-fwd", pane),
-                "›",
+                "chevron.right",
+                "Forward (⌘])",
                 can_fwd,
                 cx.listener(move |this, _, _, cx| this.go_forward(pane, cx)),
             ))
@@ -15343,146 +15374,43 @@ impl Shuffle {
             .child(self.render_view_toolbar(pane, cx))
     }
 
-    /// View-mode switcher (list / icons / gallery) + the Sort-By button.
+    /// File actions, view modes and sort — one button model for all of them.
     fn render_view_toolbar(&self, pane: usize, cx: &Context<Self>) -> impl IntoElement {
         let t = theme();
         let view = self.tab(pane).view;
-        let btn = |id: &'static str, glyph: &'static str, name: &'static str, mode: ViewMode, cx: &Context<Self>| {
-            let on = view == mode;
-            div()
-                .id((id, pane)) // ids must be unique per pane, or only one pane works
-                .flex_none()
-                .w(px(24.0))
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .cursor_pointer()
-                .text_color(if on { rgb(t.text) } else { rgb(t.text_dim) })
-                .when(on, |s| s.bg(rgb(t.surface)))
-                .hover(|s| s.bg(rgb(t.hover)))
-                .child(glyph)
-                .tooltip(tip(name))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.set_view(pane, mode, cx);
-                }))
-        };
-        // Magnifier that opens the command palette (Cmd+P) — a mouse-reachable
-        // entry point sitting alongside the view-mode icons.
-        let search_btn = div()
-            .id(("palette-search", pane))
-            .flex_none()
-            .w(px(24.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(rgb(t.text_dim))
-            .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
-            .child("🔍")
-            .tooltip(tip("Search (⌘P)"))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.active_pane = pane;
-                if !this.palette_open {
-                    this.toggle_palette(window, cx);
-                }
-            }));
-        // New Folder — creates a folder in this pane and drops into rename.
-        // Remote tabs can't create folders locally, so hide it there.
         let is_remote = self.tab(pane).remote.is_some();
-        let new_folder_btn = div()
-            .id(("tb-new-folder", pane))
-            .flex_none()
-            .w(px(24.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(rgb(t.text_dim))
-            .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
-            .child("🗀")
-            .tooltip(tip("New Folder (⇧⌘N)"))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.active_pane = pane;
-                this.new_folder(pane, window, cx);
-            }));
-        // Delete — Trash the selection; greyed out when nothing is selected.
-        let has_sel =
-            !self.tab(pane).selection.is_empty() || self.tab(pane).anchor.is_some();
-        let delete_btn = div()
-            .id(("tb-delete", pane))
-            .flex_none()
-            .w(px(24.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .when(has_sel, |d| d.text_color(rgb(t.text_dim)))
-            .when(!has_sel, |d| d.text_color(Theme::alpha(t.text_dim, 0x66)))
-            .child("🗑")
-            .tooltip(tip(if has_sel { "Move to Trash (⌫)" } else { "Move to Trash (select an item first)" }))
-            .when(has_sel, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.active_pane = pane;
-                        this.request_delete(pane, cx);
-                    }))
-            });
-        // Sort has no effect in Column view (columns are always folders-first,
-        // by name), so grey it out and make it inert there rather than misleading.
+        let has_sel = !self.tab(pane).selection.is_empty() || self.tab(pane).anchor.is_some();
         let sort_enabled = view != ViewMode::Columns;
-        let sort_btn = div()
-            .id(("sort-by", pane))
-            .flex_none()
-            .px_2()
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .rounded_md()
-            .when(sort_enabled, |d| d.text_color(rgb(t.text_dim)))
-            .when(!sort_enabled, |d| d.text_color(Theme::alpha(t.text_dim, 0x66)))
-            .child("⇅")
-            .tooltip(tip(if sort_enabled { "Sort By" } else { "Sort By (not available in Column view)" }))
-            .when(sort_enabled, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            let (x, y) = (
-                                f64::from(ev.position.x) as f32,
-                                f64::from(ev.position.y) as f32,
-                            );
-                            this.sort_menu = Some((pane, x, y));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-            });
-        // Share the selection (the native share popover, at the button).
-        let share_btn = div()
-            .id(("tb-share", pane))
-            .flex_none()
-            .w(px(24.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .when(has_sel, |d| d.text_color(rgb(t.text_dim)))
-            .when(!has_sel, |d| d.text_color(Theme::alpha(t.text_dim, 0x66)))
-            .child("⇪")
-            .tooltip(tip(if has_sel { "Share… (⇧⌘S)" } else { "Share (select an item first)" }))
-            .when(has_sel, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
+        // A narrow pane (split view) can't fit every button beside a useful
+        // breadcrumb: the four view buttons fold into one that opens a view
+        // menu, and in a very narrow pane the extras step aside too.
+        // Thresholds are in pane points: below `compact` the four view buttons
+        // fold into one menu, below `tiny` the two extras step aside.
+        let w = pane_width(pane);
+        let compact = w > 0.0 && w < 560.0;
+        let tiny = w > 0.0 && w < 380.0;
+
+        // --- file actions ----------------------------------------------------
+        let mut actions = div().flex_none().flex().items_center().gap_0p5();
+        if !is_remote && !tiny {
+            actions = actions.child(
+                tb_button(("tb-new-folder", pane), "folder.badge.plus", "New Folder (⇧⌘N)", true, false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.active_pane = pane;
+                        this.new_folder(pane, window, cx);
+                    })),
+            );
+        }
+        if !is_remote {
+            let share = tb_button(
+                ("tb-share", pane),
+                "square.and.arrow.up",
+                if has_sel { "Share… (⇧⌘S)" } else { "Share (select an item first)" },
+                has_sel,
+                false,
+            );
+            actions = actions.child(if has_sel {
+                share
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -15495,61 +15423,127 @@ impl Shuffle {
                             cx.stop_propagation();
                         }),
                     )
+                    .into_any_element()
+            } else {
+                share.into_any_element()
             });
-        // A narrow pane (split view) can't fit every button beside a useful
-        // breadcrumb: the four view buttons fold into one that opens a view
-        // menu, and in a very narrow pane the extras step aside too.
-        let w = pane_width(pane);
-        let compact = w > 0.0 && w < 640.0;
-        let tiny = w > 0.0 && w < 470.0;
-        let (cur_glyph, cur_name) = match view {
-            ViewMode::List => ("☰", "List"),
-            ViewMode::Icons => ("▦", "Icons"),
-            ViewMode::Columns => ("▥", "Columns"),
-            ViewMode::Gallery => ("▭", "Gallery"),
-        };
-        let view_menu_btn = div()
-            .id(("view-menu", pane))
-            .flex_none()
-            .px_1p5()
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .gap_0p5()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(rgb(t.text))
-            .bg(rgb(t.surface))
-            .hover(|s| s.bg(rgb(t.hover)))
-            .child(cur_glyph)
-            .child(div().text_xs().text_color(rgb(t.text_dim)).child("▾"))
-            .tooltip(tip(format!("View: {cur_name}")))
-            .on_mouse_down(
+            let delete = tb_button(
+                ("tb-delete", pane),
+                "trash",
+                if has_sel { "Move to Trash (⌫)" } else { "Move to Trash (select an item first)" },
+                has_sel,
+                false,
+            );
+            actions = actions.child(if has_sel {
+                delete
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.active_pane = pane;
+                        this.request_delete(pane, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                delete.into_any_element()
+            });
+        }
+        if !tiny {
+            // Mouse-reachable entry point to the command palette (⌘P).
+            actions = actions.child(
+                tb_button(
+                    ("palette-search", pane),
+                    "magnifyingglass",
+                    "Search (⌘P)",
+                    true,
+                    self.palette_open,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.active_pane = pane;
+                    if !this.palette_open {
+                        this.toggle_palette(window, cx);
+                    }
+                })),
+            );
+        }
+
+        // --- view modes ------------------------------------------------------
+        let (cur_symbol, cur_name) = view_symbol(view);
+        let mut views = div().flex_none().flex().items_center().gap_0p5();
+        if compact {
+            let active_bg = toolbar_button_bg(&t, true, true, false).unwrap_or(t.surface);
+            let hover_bg = toolbar_button_bg(&t, true, true, true).unwrap_or(t.hover);
+            views = views.child(
+                div()
+                    .id(("view-menu", pane))
+                    .flex_none()
+                    .h(px(TB_BTN_H))
+                    .px_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(active_bg))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .child(symbol_el(cur_symbol, TB_ICON_PX, t.accent))
+                    .child(symbol_el("chevron.down", 9.0, t.accent))
+                    .tooltip(tip(format!("View: {cur_name}")))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                            this.open_view_menu(pane, x, y, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        } else {
+            for (mode, id, symbol, name) in [
+                (ViewMode::List, "view-list", "list.bullet", "List view"),
+                (ViewMode::Icons, "view-icons", "square.grid.2x2", "Icon view"),
+                (ViewMode::Columns, "view-columns", "rectangle.split.3x1", "Column view"),
+                (ViewMode::Gallery, "view-gallery", "rectangle.inset.filled", "Gallery view"),
+            ] {
+                views = views.child(
+                    tb_button((id, pane), symbol, name, true, view == mode)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_view(pane, mode, cx);
+                        })),
+                );
+            }
+        }
+
+        // --- sort ------------------------------------------------------------
+        let sort = tb_button(
+            ("sort-by", pane),
+            "arrow.up.arrow.down",
+            if sort_enabled { "Sort By" } else { "Sort By (not available in Column view)" },
+            sort_enabled,
+            self.sort_menu.is_some_and(|(p, _, _)| p == pane),
+        );
+        let sort = if sort_enabled {
+            sort.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
-                    this.open_view_menu(pane, x, y, cx);
+                    let (x, y) = (f64::from(ev.position.x) as f32, f64::from(ev.position.y) as f32);
+                    this.sort_menu = Some((pane, x, y));
                     cx.stop_propagation();
+                    cx.notify();
                 }),
-            );
+            )
+            .into_any_element()
+        } else {
+            sort.into_any_element()
+        };
+
         div()
             .flex_none()
             .flex()
             .items_center()
-            .gap_1()
             .pl_2()
-            // File actions (hidden on remote tabs, which can't create locally).
-            .when(!is_remote && !tiny, |d| d.child(new_folder_btn))
-            .when(!is_remote, |d| d.child(share_btn).child(delete_btn))
-            .when(!tiny, |d| d.child(search_btn))
-            .when(compact, |d| d.child(view_menu_btn))
-            .when(!compact, |d| {
-                d.child(btn("view-list", "☰", "List view", ViewMode::List, cx))
-                    .child(btn("view-icons", "▦", "Icon view", ViewMode::Icons, cx))
-                    .child(btn("view-columns", "▥", "Column view", ViewMode::Columns, cx))
-                    .child(btn("view-gallery", "▭", "Gallery view", ViewMode::Gallery, cx))
-            })
-            .child(sort_btn)
+            .child(actions)
+            .child(toolbar_sep())
+            .child(views)
+            .child(toolbar_sep())
+            .child(sort)
     }
 
     /// The compact toolbar's view picker, as a small menu at (x, y).
@@ -15958,7 +15952,7 @@ impl Shuffle {
                             .rounded_sm()
                             .text_color(rgb(t.text_dim))
                             .hover(|s| s.text_color(rgb(t.text)).bg(rgb(t.selected)))
-                            .child("×")
+                            .child(symbol_el("xmark", TAB_ICON_PX, t.text_dim))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.close_tab(pane, i, cx);
                                 cx.stop_propagation();
@@ -15968,12 +15962,22 @@ impl Shuffle {
             );
         }
 
+        // With the sidebar collapsed to a rail, pane 0 starts under the traffic
+        // lights: indent its tabs so they never sit behind them.
+        let lights_indent = if pane == 0 {
+            (TRAFFIC_LIGHTS_W
+                - if prefs().sidebar_collapsed { SIDEBAR_COLLAPSED_W } else { SIDEBAR_W })
+            .max(0.0)
+        } else {
+            0.0
+        };
         div()
             .flex_none()
             .flex()
             .items_center()
             .gap_1()
-            .px_1()
+            .pl(px(4.0 + lights_indent))
+            .pr(px(4.0))
             .h(px(TAB_H))
             .bg(rgb(t.sidebar))
             .border_b_1()
@@ -15999,7 +16003,7 @@ impl Shuffle {
                     .text_color(rgb(t.text_muted))
                     .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.text)))
                     .active(|s| s.bg(rgb(t.selected)))
-                    .child("+")
+                    .child(symbol_el("plus", 12.0, t.text_muted))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.new_tab_in(pane, cx);
                     })),
@@ -17170,10 +17174,7 @@ impl Render for Shuffle {
                     }
                 }),
             )
-            // A slim titlebar strip in the app's own background color. With the
-            // OS titlebar transparent, this is what shows behind the traffic
-            // lights, and it keeps the content clear of them.
-            .child(div().flex_none().w_full().h(px(TITLEBAR_H)).bg(rgb(t.bg)));
+            ;
 
         // The update bar (available / downloading / failed), just under the titlebar.
         if let Some(banner) = self.render_update_banner(cx) {
@@ -17473,33 +17474,318 @@ fn display_path(p: &Path) -> String {
     p.display().to_string()
 }
 
-/// A back/forward navigation arrow. Dimmed and inert when `enabled` is false.
-fn nav_arrow(
+// ----- toolbar chrome --------------------------------------------------------
+//
+// Every control in the title band and the path bar is drawn from the helpers
+// below, so size, spacing and states are identical everywhere. The glyphs are
+// real SF Symbols: AppKit rasterises each one once and the theme colour is
+// applied as a tint. That replaces the Unicode/emoji mix the toolbar used to
+// show — two of those had no glyph in the system font at all (the "new folder"
+// button rendered as a tofu "?").
+
+/// Hit area of one toolbar button, and the size its symbol is drawn at.
+const TB_BTN_W: f32 = 26.0;
+const TB_BTN_H: f32 = 24.0;
+const TB_ICON_PX: f32 = 15.0;
+/// Icon size inside a tab chip (close button, add button).
+const TAB_ICON_PX: f32 = 11.0;
+
+thread_local! {
+    /// Rasterised SF Symbols, keyed by (name, pixel size, tint).
+    static SYMBOL_CACHE: RefCell<HashMap<(String, u32, u32), Arc<RenderImage>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Blend `fg` over `bg`; `t` = 0 keeps the background, 1 the foreground.
+fn mix(fg: u32, bg: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let f = ((fg >> shift) & 0xff) as f32;
+        let b = ((bg >> shift) & 0xff) as f32;
+        ((b + (f - b) * t).round() as u32) & 0xff
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// WCAG relative luminance of an 0xRRGGBB colour.
+fn luminance(color: u32) -> f32 {
+    let f = |v: u32| {
+        let c = v as f32 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f((color >> 16) & 0xff) + 0.7152 * f((color >> 8) & 0xff) + 0.0722 * f(color & 0xff)
+}
+
+/// Contrast ratio between two colours (1.0 … 21.0).
+fn contrast(a: u32, b: u32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Background of a toolbar button: an accent wash when active, the hover tint
+/// under the pointer, otherwise nothing (the bar shows through).
+fn toolbar_button_bg(t: &Theme, enabled: bool, active: bool, hovered: bool) -> Option<u32> {
+    if active {
+        Some(mix(t.accent, t.bg, if hovered { 0.30 } else { 0.16 }))
+    } else if hovered && enabled {
+        Some(t.hover)
+    } else {
+        None
+    }
+}
+
+/// Icon colour for a toolbar button. Active commands take the theme accent,
+/// idle ones a neutral tone chosen to stay legible (≥ 3:1) on the bar, disabled
+/// ones that same tone faded into the background.
+fn toolbar_icon_color(t: &Theme, enabled: bool, active: bool, hovered: bool) -> u32 {
+    if active {
+        let bg = toolbar_button_bg(t, enabled, true, hovered).unwrap_or(t.bg);
+        if contrast(t.accent, bg) >= 3.0 || contrast(t.text, bg) < 3.0 {
+            t.accent
+        } else {
+            t.text
+        }
+    } else if !enabled {
+        mix(t.text_muted, t.bg, 0.45)
+    } else if contrast(t.text_muted, t.bg) >= 3.0 {
+        t.text_muted
+    } else {
+        t.text
+    }
+}
+
+/// The sidebar collapse / expand control (a chevron in a soft button).
+fn sidebar_toggle(collapsed: bool, cx: &Context<Shuffle>) -> impl IntoElement {
+    div()
+        .id("sidebar-toggle")
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(22.0))
+        .h(px(22.0))
+        .rounded_md()
+        .cursor_pointer()
+        .child(symbol_el(
+            if collapsed { "chevron.right" } else { "chevron.left" },
+            13.0,
+            theme().text_dim,
+        ))
+        .hover(|s| s.bg(rgb(theme().hover)))
+        .tooltip(tip(if collapsed { "Expand sidebar" } else { "Collapse sidebar" }))
+        // A click on the toggle must not start a window drag.
+        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            let mut np = prefs();
+            np.sidebar_collapsed = !np.sidebar_collapsed;
+            apply_prefs(np, cx);
+            cx.notify();
+        }))
+}
+
+/// One toolbar button: same box, radius and states everywhere. The caller adds
+/// the click handler, so a disabled button simply has none.
+fn tb_button(
     id: impl Into<ElementId>,
-    glyph: &'static str,
+    symbol: &'static str,
+    label: impl Into<String>,
     enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
     let t = theme();
+    let color = toolbar_icon_color(&t, enabled, active, false);
     let base = div()
         .id(id)
         .flex_none()
-        .w(px(22.0))
-        .h(px(22.0))
+        .w(px(TB_BTN_W))
+        .h(px(TB_BTN_H))
         .flex()
         .items_center()
         .justify_center()
         .rounded_md()
-        .text_color(if enabled { rgb(t.text) } else { rgb(t.text_dim) })
-        .child(glyph);
-    if enabled {
-        base.cursor_pointer()
-            .hover(|s| s.bg(rgb(t.hover)))
-            .on_click(on_click)
-            .into_any_element()
-    } else {
-        base.into_any_element()
+        .child(symbol_el(symbol, TB_ICON_PX, color))
+        .tooltip(tip(label));
+    let base = match toolbar_button_bg(&t, enabled, active, false) {
+        Some(c) => base.bg(rgb(c)),
+        None => base,
+    };
+    if !enabled {
+        return base;
     }
+    let hover_bg = toolbar_button_bg(&t, enabled, active, true).unwrap_or(t.hover);
+    base.cursor_pointer().hover(move |s| s.bg(rgb(hover_bg)))
+}
+
+/// Draw one SF Symbol tinted with `color`, at `TB_ICON_PX`-style point size.
+/// Falls back to the nearest text glyph when the system has no such symbol, so
+/// old macOS still shows something instead of an empty box.
+fn symbol_el(name: &'static str, size: f32, color: u32) -> AnyElement {
+    if let Some(image) = symbol_image(name, size, color) {
+        return gpui::img(ImageSource::Render(image))
+            .w(px(size))
+            .h(px(size))
+            .into_any_element();
+    }
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(symbol_glyph(name))
+        .into_any_element()
+}
+
+/// Symbol and human name for a view mode.
+fn view_symbol(view: ViewMode) -> (&'static str, &'static str) {
+    match view {
+        ViewMode::List => ("list.bullet", "List"),
+        ViewMode::Icons => ("square.grid.2x2", "Icons"),
+        ViewMode::Columns => ("rectangle.split.3x1", "Columns"),
+        ViewMode::Gallery => ("rectangle.inset.filled", "Gallery"),
+    }
+}
+
+/// Text fallback for a symbol name (macOS versions without it).
+fn symbol_glyph(name: &str) -> &'static str {
+    match name {
+        "chevron.left" => "‹",
+        "chevron.right" => "›",
+        "chevron.down" => "▾",
+        "magnifyingglass" => "⌕",
+        "folder.badge.plus" => "+",
+        "trash" => "⌫",
+        "square.and.arrow.up" => "⇧",
+        "arrow.up.arrow.down" => "⇅",
+        "list.bullet" => "☰",
+        "square.grid.2x2" => "▦",
+        "rectangle.split.3x1" => "▥",
+        "rectangle.inset.filled" => "▭",
+        "plus" => "+",
+        "xmark" => "×",
+        _ => "•",
+    }
+}
+
+/// A rasterised, tinted SF Symbol. Cached per name + pixel size + colour: the
+/// cache holds a handful of entries per theme, not one per frame.
+fn symbol_image(name: &str, px: f32, color: u32) -> Option<Arc<RenderImage>> {
+    let side = (px * 2.0).round().clamp(8.0, 96.0) as u32;
+    let key = (name.to_string(), side, color);
+    if let Some(hit) = SYMBOL_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(hit);
+    }
+    let tiff = symbol_tiff(name, side as usize)?;
+    let decoded = image::load_from_memory(&tiff).ok()?.to_rgba8();
+    let tinted = tint_mask(decoded, color);
+    let image = render_image_from_rgba(tinted)?;
+    SYMBOL_CACHE.with(|c| {
+        c.borrow_mut().insert(key, image.clone());
+    });
+    Some(image)
+}
+
+/// Paint a monochrome symbol (black glyph on transparency) in `color`, keeping
+/// its alpha as the mask. An opaque render is keyed off its luminance instead.
+fn tint_mask(src: image::RgbaImage, color: u32) -> image::RgbaImage {
+    let (r, g, b) = (
+        ((color >> 16) & 0xff) as u8,
+        ((color >> 8) & 0xff) as u8,
+        (color & 0xff) as u8,
+    );
+    let mut out = src;
+    for p in out.pixels_mut() {
+        let [sr, sg, sb, sa] = p.0;
+        let lum = ((u32::from(sr) * 299 + u32::from(sg) * 587 + u32::from(sb) * 114) / 1000) as u8;
+        let coverage = if sa < 250 { sa } else { 255 - lum };
+        p.0 = [r, g, b, coverage];
+    }
+    out
+}
+
+/// Rasterise an SF Symbol into a `side` × `side` bitmap through AppKit.
+#[cfg(target_os = "macos")]
+fn symbol_tiff(name: &str, side: usize) -> Option<Vec<u8>> {
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+    let ns_name = NSString::from_str(name);
+    let image = unsafe {
+        objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns_name, None)
+    }?;
+
+    let rep = unsafe {
+        objc2_app_kit::NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            objc2_app_kit::NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            side as isize,
+            side as isize,
+            8,
+            4,
+            true,
+            false,
+            objc2_app_kit::NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    let ctx = objc2_app_kit::NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    objc2_app_kit::NSGraphicsContext::saveGraphicsState_class();
+    objc2_app_kit::NSGraphicsContext::setCurrentContext(Some(&ctx));
+    let s = side as f64;
+    let dst = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(s, s));
+    let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    unsafe {
+        image.drawInRect_fromRect_operation_fraction(
+            dst,
+            zero,
+            objc2_app_kit::NSCompositingOperation::SourceOver,
+            1.0,
+        )
+    };
+    objc2_app_kit::NSGraphicsContext::restoreGraphicsState_class();
+
+    let data: objc2::rc::Retained<objc2_foundation::NSData> = rep.TIFFRepresentation()?;
+    if data.len() == 0 {
+        return None;
+    }
+    Some(data.to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn symbol_tiff(_name: &str, _side: usize) -> Option<Vec<u8>> {
+    None
+}
+
+/// A back/forward navigation arrow. Dimmed and inert when `enabled` is false.
+fn nav_button(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let button = tb_button(id, symbol, label, enabled, false);
+    if enabled {
+        button.on_click(on_click).into_any_element()
+    } else {
+        button.into_any_element()
+    }
+}
+
+/// A 1px rule between toolbar groups, like the ones Finder puts between
+/// actions, view modes and sort.
+fn toolbar_sep() -> AnyElement {
+    div()
+        .flex_none()
+        .w(px(1.0))
+        .h(px(14.0))
+        .mx_1()
+        .bg(rgb(theme().border_strong))
+        .into_any_element()
 }
 
 /// One clickable breadcrumb segment that navigates `pane` to `full` when clicked.
@@ -28841,6 +29127,55 @@ mod tests {
             apply_pref_line(&mut legacy, k, v);
         }
         assert!(!legacy.thumbs && legacy.thumbs_covers && legacy.thumbs_video);
+    }
+
+    #[test]
+    fn sf_symbols_rasterise_and_take_the_theme_tint() {
+        let image = symbol_image("magnifyingglass", 15.0, 0xff8800);
+        #[cfg(target_os = "macos")]
+        {
+            let image = image.expect("SF Symbol 'magnifyingglass' must rasterise");
+            let bytes = image.as_bytes(0).expect("one frame");
+            let n = bytes.len() / 4;
+            let painted = (0..n).filter(|i| bytes[i * 4 + 3] > 200).count();
+            let clear = (0..n).filter(|i| bytes[i * 4 + 3] == 0).count();
+            assert!(painted > 0, "the symbol came out empty");
+            assert!(clear > 0, "a template symbol must keep a transparent background");
+            // RenderImage holds BGRA, so 0xff8800 reads as B=00 G=88 R=ff.
+            let i = (0..n).find(|i| bytes[i * 4 + 3] > 200).expect("a painted pixel");
+            assert_eq!(&bytes[i * 4..i * 4 + 3], &[0x00, 0x88, 0xff], "tint not applied");
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = image;
+    }
+
+    #[test]
+    fn toolbar_states_stay_legible_in_every_theme() {
+        // The accent carries active commands; idle glyphs must stay readable on
+        // the bar in both light and dark themes, whatever the accent.
+        for (name, t) in PRESETS.iter() {
+            let idle = toolbar_icon_color(t, true, false, false);
+            let active = toolbar_icon_color(t, true, true, false);
+            let active_bg = toolbar_button_bg(t, true, true, false).expect("active background");
+            assert!(
+                contrast(idle, t.bg) >= 3.0,
+                "{name}: idle icon {idle:#08x} on {:#08x} is {:.2}:1",
+                t.bg,
+                contrast(idle, t.bg)
+            );
+            assert!(
+                contrast(active, active_bg) >= 3.0,
+                "{name}: active icon is {:.2}:1 on its wash",
+                contrast(active, active_bg)
+            );
+            // Disabled reads as "there but inert": dimmer than idle, still visible.
+            let disabled = toolbar_icon_color(t, false, false, false);
+            assert!(
+                contrast(disabled, t.bg) < contrast(idle, t.bg),
+                "{name}: a disabled glyph must be dimmer than an idle one"
+            );
+            assert!(contrast(disabled, t.bg) > 1.2, "{name}: disabled glyph vanished");
+        }
     }
 
     #[test]
