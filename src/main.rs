@@ -368,6 +368,8 @@ struct Prefs {
     sidebar_icon: u32,
     /// Colour of folder names in the list, grid and columns, 0 = accent.
     dir_text: u32,
+    /// Colour of the sidebar's labels, 0 = the theme's text tones.
+    sidebar_text: u32,
     /// Typeface for the labels under the Icons grid: 0 system, 1 mono,
     /// 2 serif, 3 rounded.
     icon_label_font: u8,
@@ -418,6 +420,7 @@ impl Default for Prefs {
             groups_enabled: false,
             sidebar_icon: 0,
             dir_text: 0,
+            sidebar_text: 0,
             icon_label_font: 0,
             icon_label_scale: 100,
             show_filter_button: true,
@@ -456,6 +459,7 @@ thread_local! {
         groups_enabled: false,
         sidebar_icon: 0,
         dir_text: 0,
+        sidebar_text: 0,
         icon_label_font: 0,
         icon_label_scale: 100,
         show_filter_button: true,
@@ -1331,6 +1335,7 @@ enum ColorTarget {
     MenuBg,
     MenuText,
     SidebarIcon,
+    SidebarText,
     DirText,
 }
 
@@ -1520,6 +1525,11 @@ impl Settings {
                             ColorTarget::SidebarIcon => {
                                 let mut np = prefs();
                                 np.sidebar_icon = c;
+                                apply_prefs(np, cx);
+                            }
+                            ColorTarget::SidebarText => {
+                                let mut np = prefs();
+                                np.sidebar_text = c;
                                 apply_prefs(np, cx);
                             }
                             ColorTarget::DirText => {
@@ -2728,6 +2738,16 @@ impl Settings {
                         self.pref_color_row("navicon", prefs().sidebar_icon, |p, c| p.sidebar_icon = c, cx)
                             .into_any_element(),
                         self.hex_field(ColorTarget::SidebarIcon, prefs().sidebar_icon, cx)
+                            .into_any_element(),
+                    ),
+                    color_block(
+                        "Sidebar labels",
+                        "The names beside Favorites, disks and servers. 000000 keeps the theme's text tones.",
+                        ColorTarget::SidebarText,
+                        prefs().sidebar_text,
+                        self.pref_color_row("navtext", prefs().sidebar_text, |p, c| p.sidebar_text = c, cx)
+                            .into_any_element(),
+                        self.hex_field(ColorTarget::SidebarText, prefs().sidebar_text, cx)
                             .into_any_element(),
                     ),
                     color_block(
@@ -15410,7 +15430,7 @@ impl Shuffle {
                     .items_center()
                     .rounded_md()
                     .cursor_pointer()
-                    .text_color(rgb(theme().text_muted))
+                    .text_color(rgb(sidebar_text_color(&theme(), false)))
                     .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)));
                 let icon = nav_icon_el(NavIcon::Remote, &theme(), false);
                 let row = if collapsed {
@@ -15450,7 +15470,7 @@ impl Shuffle {
                 .items_center()
                 .rounded_md()
                 .cursor_pointer()
-                .text_color(rgb(theme().text_muted))
+                .text_color(rgb(sidebar_text_color(&theme(), false)))
                 .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)));
             let icon = nav_icon_el(NavIcon::Connect, &theme(), false);
             let base = if collapsed {
@@ -17884,6 +17904,20 @@ fn dir_name_color(t: &Theme) -> u32 {
     }
 }
 
+/// Colour of a sidebar row's label: the user's choice, else the theme's text
+/// tones (bright for the selected row, muted otherwise), with the usual
+/// contrast guard so a chosen colour can never disappear into the sidebar.
+fn sidebar_text_color(t: &Theme, active: bool) -> u32 {
+    let bg = if active { t.surface } else { t.sidebar };
+    let fallback = if active { t.text } else { t.text_muted };
+    let chosen = prefs().sidebar_text;
+    if chosen != 0 && contrast(chosen, bg) >= 3.0 {
+        chosen
+    } else {
+        fallback
+    }
+}
+
 /// A rasterised, tinted SF Symbol. Cached per name + pixel size + colour: the
 /// cache holds a handful of entries per theme, not one per frame.
 fn symbol_image(name: &str, px: f32, color: u32) -> Option<Arc<RenderImage>> {
@@ -19939,7 +19973,7 @@ fn nav_item(
         .items_center()
         .rounded_md()
         .cursor_pointer()
-        .text_color(rgb(if active { t.text } else { t.text_muted }));
+        .text_color(rgb(sidebar_text_color(&t, active)));
     base = if collapsed {
         base.mx_1().px_0().py_1().justify_center()
     } else {
@@ -26858,9 +26892,9 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
             p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
-            p.sidebar_icon, p.dir_text, p.icon_label_font, p.icon_label_scale
+            p.sidebar_icon, p.dir_text, p.sidebar_text, p.icon_label_font, p.icon_label_scale
         );
         let _ = fs::write(&file, body);
     }
@@ -27019,6 +27053,9 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         }
         "dir_text" => {
             p.dir_text = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
+        }
+        "sidebar_text" => {
+            p.sidebar_text = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
         }
         "icon_label_font" => p.icon_label_font = v.parse::<u8>().unwrap_or(0).min(3),
         "icon_label_scale" => {
@@ -29545,6 +29582,26 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_labels_follow_their_colour_preference() {
+        let t = PRESETS[0].1;
+        let mut p = Prefs::default();
+        set_active_prefs(p);
+        // Default: the theme's own tones, brighter on the selected row.
+        assert_eq!(sidebar_text_color(&t, false), t.text_muted);
+        assert_eq!(sidebar_text_color(&t, true), t.text);
+        // A chosen colour applies to both states...
+        p.sidebar_text = 0xffd7a8;
+        set_active_prefs(p);
+        assert_eq!(sidebar_text_color(&t, false), 0xffd7a8);
+        assert_eq!(sidebar_text_color(&t, true), 0xffd7a8);
+        // ...unless it would vanish into the sidebar.
+        p.sidebar_text = t.sidebar;
+        set_active_prefs(p);
+        assert_eq!(sidebar_text_color(&t, false), t.text_muted);
+        set_active_prefs(Prefs::default());
+    }
+
+    #[test]
     fn an_illegible_custom_menu_text_falls_back_to_the_theme() {
         // The case that prompted this: black text stored for a dark menu.
         let mut ms = MenuStyle { bg: 0x3c3c3c, text: 0x000000, opacity: 100, font_px: 14.0, custom: true };
@@ -29597,10 +29654,12 @@ mod tests {
         let mut p = Prefs::default();
         apply_pref_line(&mut p, "sidebar_icon", "ff8800");
         apply_pref_line(&mut p, "dir_text", "ff9f0a");
+        apply_pref_line(&mut p, "sidebar_text", "ffd7a8");
         apply_pref_line(&mut p, "icon_label_font", "2");
         apply_pref_line(&mut p, "icon_label_scale", "90");
         assert_eq!(p.sidebar_icon, 0xff8800);
         assert_eq!(p.dir_text, 0xff9f0a);
+        assert_eq!(p.sidebar_text, 0xffd7a8);
         assert_eq!(p.icon_label_font, 2);
         assert_eq!(p.icon_label_scale, 90);
         // A file written before these existed keeps the defaults.
@@ -29608,6 +29667,7 @@ mod tests {
         apply_pref_line(&mut legacy, "thumbs", "true");
         assert_eq!(legacy.sidebar_icon, 0);
         assert_eq!(legacy.dir_text, 0);
+        assert_eq!(legacy.sidebar_text, 0);
         assert_eq!(legacy.icon_label_font, 0);
         assert_eq!(legacy.icon_label_scale, 100);
     }
