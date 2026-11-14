@@ -25992,7 +25992,95 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
     }
 }
 
+/// `--thumb-bench <dir> [px]`: generate thumbnails for every media file found
+/// (up to 500 files, 3 levels deep) and report how long each took. Same code
+/// path as the feature, minus the UI and the queue, so the numbers are
+/// directly comparable. `ru_maxrss` is printed as the memory high-water mark
+/// of the run (macOS reports bytes).
+fn thumb_bench(dir: &Path, px: u32) {
+    let mut found: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if out.len() >= 500 || depth > 3 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, depth + 1, out);
+            } else if is_image(&p) || is_video(&p) {
+                out.push(p);
+                if out.len() >= 500 {
+                    return;
+                }
+            }
+        }
+    }
+    walk(dir, 0, &mut found);
+
+    let mut times: Vec<f64> = Vec::with_capacity(found.len());
+    let mut failures = 0usize;
+    let mut total_bytes = 0usize;
+    for path in &found {
+        let t0 = Instant::now();
+        let image = ql_thumbnail_timeout(path, f64::from(px), THUMB_QL_TIMEOUT);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        match image {
+            Some(img) => {
+                let s = img.size(0);
+                total_bytes += (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4;
+            }
+            None => failures += 1,
+        }
+    }
+
+    let mut sorted = times.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pct = |p: f64| -> f64 {
+        if sorted.is_empty() {
+            0.0
+        } else {
+            sorted[((sorted.len() as f64 - 1.0) * p).round() as usize]
+        }
+    };
+    let total: f64 = times.iter().sum();
+    let max_rss = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage.ru_maxrss as usize
+    };
+    eprintln!(
+        "thumb-bench: {} files at {} px, {} ms total, p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms, {} failed",
+        found.len(),
+        px,
+        total.round() as u64,
+        pct(0.50),
+        pct(0.95),
+        pct(1.0),
+        failures
+    );
+    eprintln!(
+        "thumb-bench: decoded {} MiB ({:.0} KiB/file), peak RSS {} MiB",
+        total_bytes / (1024 * 1024),
+        if found.is_empty() { 0.0 } else { total_bytes as f64 / 1024.0 / found.len() as f64 },
+        max_rss / (1024 * 1024)
+    );
+}
+
 fn main() {
+    // Hidden benchmark mode: `shuffle --thumb-bench <folder> [px]` generates a
+    // thumbnail for every picture/video found (recursively, capped) and prints
+    // timings — the reference point for cache decisions on slow volumes.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--thumb-bench" {
+        let px = args
+            .get(3)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(128)
+            .clamp(32, 512);
+        thumb_bench(Path::new(&args[2]), px);
+        return;
+    }
     // Hidden benchmark mode: `shuffle --index-bench <query>` builds the ~/ index
     // and runs a search, printing timings and the top hits, then exits.
     let args: Vec<String> = std::env::args().collect();
