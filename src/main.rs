@@ -15238,7 +15238,7 @@ impl Shuffle {
                         if ev.click_count >= 2 {
                             window.zoom_window();
                         } else {
-                            window.start_window_move();
+                            start_native_window_move(window);
                         }
                     }),
                 )
@@ -16018,30 +16018,28 @@ impl Shuffle {
                 );
         }
 
-        // Right-edge split target — only present while a *tab* is being
-        // dragged, so it never blocks normal interaction and its border never
-        // shows up as a stray line during file drags.
-        if cx.has_active_drag() && TAB_DRAG_LIVE.load(Ordering::Relaxed) {
-            let new_pane = self.panes.len();
-            row = row.child(
-                div()
-                    .id("split-zone")
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .w(relative(0.32))
-                    .border_l_2()
-                    .border_color(rgb(theme().border))
-                    .drag_over::<TabDrag>(|s, _, _, _| {
-                        s.bg(Theme::alpha(theme().accent, 0x33))
-                            .border_color(rgb(theme().accent))
-                    })
-                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                        this.move_tab(*drag, new_pane, 0, cx);
-                    })),
-            );
-        }
+        // Keep the drop hitbox registered before a drag starts. A fast drag
+        // can end before GPUI paints another frame; creating it only while
+        // dragging would leave the release to an underlying tab-strip target.
+        let dragging = cx.has_active_drag() && TAB_DRAG_LIVE.load(Ordering::Relaxed);
+        let new_pane = self.panes.len();
+        row = row.child(
+            div()
+                .id("split-zone")
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(relative(0.32))
+                .when(dragging, |d| d.border_l_2().border_color(rgb(theme().border)))
+                .drag_over::<TabDrag>(|s, _, _, _| {
+                    s.bg(Theme::alpha(theme().accent, 0x33))
+                        .border_color(rgb(theme().accent))
+                })
+                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                    this.move_tab(*drag, new_pane, 0, cx);
+                })),
+        );
         row
     }
 
@@ -16201,16 +16199,9 @@ impl Shuffle {
         } else {
             0.0
         };
-        // Drop targets, from the chips outward: a chip inserts at its index, the
-        // free space after the "+" appends, and the right end splits the pane
-        // (the way the same gesture works in the content area).
-        //
-        // None of these live on the strip itself: GPUI dispatches a drop to the
-        // *last painted* listener first, so a listener on the strip would run
-        // before its own children and swallow every chip drop.
-        let dragging = cx.has_active_drag() && TAB_DRAG_LIVE.load(Ordering::Relaxed);
-        let split_target = self.panes.len();
-        let strip = div()
+        // A chip inserts at its index, the space after "+" appends, and
+        // the canvas-wide right edge handles splitting.
+        div()
             .relative()
             .flex_none()
             .flex()
@@ -16249,29 +16240,18 @@ impl Shuffle {
                     .id(("tab-space", pane))
                     .flex_1()
                     .h_full()
+                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                        if ev.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            start_native_window_move(window);
+                        }
+                    })
                     .on_drop(cx.listener(move |this, from: &TabDrag, _, cx| {
                         let len = this.pane(pane).tabs.len();
                         this.move_tab(*from, pane, len, cx);
                     })),
-            );
-        if !dragging {
-            return strip;
-        }
-        strip.child(
-            div()
-                .id(("tab-split", pane))
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .w(relative(0.25))
-                .border_l_2()
-                .border_color(rgb(t.accent))
-                .drag_over::<TabDrag>(|s, _, _, _| s.bg(Theme::alpha(theme().accent, 0x33)))
-                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                    this.move_tab(*drag, split_target, 0, cx);
-                })),
-        )
+            )
     }
 
     /// Render one pane: tab strip → path bar → column header → virtualized
@@ -22021,6 +22001,37 @@ fn ns_view_ptr(window: &Window) -> Option<*mut std::ffi::c_void> {
     }
 }
 
+/// Disable automatic titlebar dragging: the tab strip occupies that area.
+fn install_tab_content_view(window: &Window) {
+    use objc2::runtime::AnyObject;
+    let Some(view) = ns_view_ptr(window) else { return };
+    // SAFETY: GPUI's live NSView and owning NSWindow are used on the main thread.
+    unsafe {
+        let native: *mut AnyObject = objc2::msg_send![view.cast::<AnyObject>(), window];
+        if !native.is_null() {
+            let _: () = objc2::msg_send![native, setMovable: false];
+        }
+    }
+}
+
+/// GPUI's start_window_move is a no-op on macOS. Track the native drag only
+/// from empty titlebar areas, then disable automatic dragging again.
+fn start_native_window_move(window: &Window) {
+    use objc2::runtime::AnyObject;
+    let Some(view) = ns_view_ptr(window) else { return };
+    // SAFETY: Called synchronously from a main-thread AppKit mouse-down event.
+    unsafe {
+        let native: *mut AnyObject = objc2::msg_send![view.cast::<AnyObject>(), window];
+        let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        let event: *mut AnyObject = objc2::msg_send![app, currentEvent];
+        if !native.is_null() && !event.is_null() {
+            let _: () = objc2::msg_send![native, setMovable: true];
+            let _: () = objc2::msg_send![native, performWindowDragWithEvent: event];
+            let _: () = objc2::msg_send![native, setMovable: false];
+        }
+    }
+}
+
 thread_local! {
     /// Each pane's width as of the last paint (0 = not yet measured).
     static PANE_W: RefCell<[f32; 2]> = const { RefCell::new([0.0; 2]) };
@@ -27767,6 +27778,7 @@ fn open_main_window(cx: &mut App) {
             // Focus the root so it receives keystrokes (Cmd+P) immediately.
             window.focus(&view.read(cx).focus);
             MAIN_VIEW.with(|v| *v.borrow_mut() = Some(view.downgrade()));
+            install_tab_content_view(window);
             view
         },
     );
