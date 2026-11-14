@@ -94,12 +94,23 @@ PLIST
 # bundle). A stable signing identity + fixed bundle id is what lets macOS
 # remember granted folder/privacy permissions across launches and rebuilds,
 # instead of re-prompting every run (which ad-hoc signing causes).
-SIGN_ID="${SHUFFLE_SIGN_ID:-Apple Development: Jaime Guzman (7UB4C2P6D6)}"
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
-    SIGN_WITH="$SIGN_ID"
-    echo "Signed with: $SIGN_ID"
+# Preference order: an explicit SHUFFLE_SIGN_ID, then any local development
+# certificate already in the keychain. Both are stable across rebuilds, which is
+# what keeps macOS from asking for folder access again on every launch.
+SIGN_WITH=""
+for candidate in "${SHUFFLE_SIGN_ID:-}" "Apple Development: Jaime Guzman (7UB4C2P6D6)" \
+                 "Shuffle Dev" "SnapLayout Dev" "Wisperbot Developer"; do
+    [ -n "$candidate" ] || continue
+    if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$candidate"; then
+        SIGN_WITH="$candidate"
+        break
+    fi
+done
+if [ -n "$SIGN_WITH" ]; then
+    echo "Signed with: $SIGN_WITH"
 else
-    echo "WARNING: signing identity not found; falling back to ad-hoc (permissions will re-prompt)."
+    echo "WARNING: no stable signing identity found; falling back to ad-hoc."
+    echo "         macOS will ask for folder access again after every rebuild."
     SIGN_WITH="-"
 fi
 # Sign nested helper executables BEFORE the app. Extra Mach-Os in Contents/MacOS
