@@ -16958,6 +16958,9 @@ impl Render for Shuffle {
         // Free the textures of every thumbnail the cache dropped since the last
         // frame. Paint is the only place with the window's sprite atlas at hand.
         thumb_release_gpu(window);
+        // A release that silently stopped happening would leave GPU textures
+        // behind for the life of the window; fail loudly in debug builds.
+        debug_assert_eq!(thumb_gpu_pending_count(), 0, "the frame did not release its textures");
         // Kick off any pending waterfall folder reads before rendering the tree.
         self.ensure_waterfall_loaded(cx);
         // Leaving a Settings tab (focus was inside it): hand the keyboard back
@@ -21836,14 +21839,29 @@ fn thumb_gpu_discard(image: Option<Arc<RenderImage>>) {
     }
 }
 
+/// Empty the release queue and hand every image to `sink`. Split from the
+/// window call so a test can watch a whole frame's release without a window;
+/// `thumb_release_gpu` is the only production caller.
+fn release_thumb_textures_with(sink: &mut dyn FnMut(Arc<RenderImage>)) {
+    let pending: Vec<Arc<RenderImage>> = THUMB_GPU_GARBAGE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for image in pending {
+        sink(image);
+    }
+}
+
 /// Release the images queued since the last frame. Must run with the window at
 /// hand, i.e. from paint: GPUI keeps one atlas per window, and a tile that is
 /// still painted is simply uploaded again on the next frame.
 fn thumb_release_gpu(window: &mut Window) {
-    let pending: Vec<Arc<RenderImage>> = THUMB_GPU_GARBAGE.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    for image in pending {
+    release_thumb_textures_with(&mut |image| {
         let _ = window.drop_image(image);
-    }
+    });
+}
+
+/// Number of images waiting for the next frame. A frame that never drains the
+/// queue (the `Render` impl losing its call) shows up here as a growing count.
+fn thumb_gpu_pending_count() -> usize {
+    THUMB_GPU_GARBAGE.with(|q| q.borrow().len())
 }
 
 #[cfg(test)]
@@ -28462,6 +28480,49 @@ mod tests {
         cache.clear();
         released += thumb_gpu_pending().len();
         assert_eq!(released, 3, "clear released a missing image");
+    }
+
+    #[test]
+    fn a_frame_releases_every_texture_the_cache_dropped() {
+        // What `Render for Shuffle` does once per frame: take the images the
+        // cache let go of and hand each one to the window's atlas. Driven here
+        // through the same function, with a plain sink instead of a window.
+        let _ = thumb_gpu_pending();
+        let img = || {
+            let frame = image::RgbaImage::from_pixel(64, 64, image::Rgba([7, 8, 9, 255]));
+            render_image_from_rgba(frame).expect("decodes")
+        };
+        let key_a = thumb_key_for(Path::new("/frame/a.png"), 0, 64);
+        let key_b = thumb_key_for(Path::new("/frame/b.png"), 0, 64);
+        let mut cache = ThumbCache::with_caps(64 * 64 * 4, 1);
+
+        let first = img();
+        let second = img();
+        let third = img();
+        let (first_id, second_id) = (first.id, second.id);
+        cache.insert(key_a.clone(), Some(first), None);
+        cache.insert(key_a.clone(), Some(second), None); // replaced → released
+        cache.insert(key_b.clone(), Some(third), None); // evicted → released
+        assert_eq!(thumb_gpu_pending_count(), 2, "the frame has two textures to free");
+
+        let mut released: Vec<gpui::ImageId> = Vec::new();
+        release_thumb_textures_with(&mut |image| released.push(image.id));
+        released.sort();
+        let mut expected = vec![first_id, second_id];
+        expected.sort();
+        assert_eq!(released, expected, "a dropped texture was not handed over, or a live one was");
+        assert_eq!(thumb_gpu_pending_count(), 0, "the frame left textures behind");
+
+        // The next frame must find nothing: releasing twice would pull a tile
+        // out from under a thumbnail that is still on screen.
+        release_thumb_textures_with(&mut |_| panic!("released the same texture twice"));
+        assert_eq!(thumb_gpu_pending_count(), 0);
+
+        // And a later eviction is picked up by the frame that follows it.
+        cache.clear();
+        assert_eq!(thumb_gpu_pending_count(), 1);
+        release_thumb_textures_with(&mut |_| {});
+        assert_eq!(thumb_gpu_pending_count(), 0);
     }
 
     #[test]
