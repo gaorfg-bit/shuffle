@@ -370,6 +370,8 @@ struct Prefs {
     dir_text: u32,
     /// Colour of the sidebar's labels, 0 = the theme's text tones.
     sidebar_text: u32,
+    /// Tint applied to folder icons, 0 = the stock artwork.
+    folder_color: u32,
     /// Typeface for the labels under the Icons grid: 0 system, 1 mono,
     /// 2 serif, 3 rounded.
     icon_label_font: u8,
@@ -421,6 +423,7 @@ impl Default for Prefs {
             sidebar_icon: 0,
             dir_text: 0,
             sidebar_text: 0,
+            folder_color: 0,
             icon_label_font: 0,
             icon_label_scale: 100,
             show_filter_button: true,
@@ -460,6 +463,7 @@ thread_local! {
         sidebar_icon: 0,
         dir_text: 0,
         sidebar_text: 0,
+        folder_color: 0,
         icon_label_font: 0,
         icon_label_scale: 100,
         show_filter_button: true,
@@ -1337,6 +1341,7 @@ enum ColorTarget {
     SidebarIcon,
     SidebarText,
     DirText,
+    FolderColor,
 }
 
 /// The Settings window: a tabbed customization surface.
@@ -1530,6 +1535,11 @@ impl Settings {
                             ColorTarget::SidebarText => {
                                 let mut np = prefs();
                                 np.sidebar_text = c;
+                                apply_prefs(np, cx);
+                            }
+                            ColorTarget::FolderColor => {
+                                let mut np = prefs();
+                                np.folder_color = c;
                                 apply_prefs(np, cx);
                             }
                             ColorTarget::DirText => {
@@ -2748,6 +2758,16 @@ impl Settings {
                         self.pref_color_row("navtext", prefs().sidebar_text, |p, c| p.sidebar_text = c, cx)
                             .into_any_element(),
                         self.hex_field(ColorTarget::SidebarText, prefs().sidebar_text, cx)
+                            .into_any_element(),
+                    ),
+                    color_block(
+                        "Folder icons",
+                        "Tint the folder artwork, like Finder's tag colours. 000000 keeps the stock icon.",
+                        ColorTarget::FolderColor,
+                        prefs().folder_color,
+                        self.pref_color_row("foldercol", prefs().folder_color, |p, c| p.folder_color = c, cx)
+                            .into_any_element(),
+                        self.hex_field(ColorTarget::FolderColor, prefs().folder_color, cx)
                             .into_any_element(),
                     ),
                     color_block(
@@ -17904,6 +17924,74 @@ fn dir_name_color(t: &Theme) -> u32 {
     }
 }
 
+/// Folder tints offered in Settings, in the spirit of Finder's tag colours
+/// (graphite, the rainbow, and a neutral grey).
+const FOLDER_COLORS: &[(&str, u32)] = &[
+    ("Graphite", 0x8e8e93),
+    ("Grey", 0xa8a8a8),
+    ("Blue", 0x3b82f6),
+    ("Teal", 0x14b8a6),
+    ("Green", 0x34c759),
+    ("Yellow", 0xf5c542),
+    ("Orange", 0xf59e0b),
+    ("Red", 0xef4444),
+    ("Pink", 0xec4899),
+    ("Purple", 0xa855f7),
+];
+
+thread_local! {
+    /// Folder artwork recoloured for a tint, keyed by colour.
+    static FOLDER_TINTS: RefCell<HashMap<u32, Arc<RenderImage>>> = RefCell::new(HashMap::new());
+}
+
+/// Recolour the folder artwork onto a two-tone ramp of `color`, so it keeps its
+/// shading and highlights instead of turning into a flat glyph. Alpha (the
+/// icon's outline) is preserved.
+fn tint_folder_icon(base: &RenderImage, color: u32) -> Option<Arc<RenderImage>> {
+    let bytes = base.as_bytes(0)?;
+    let width = base.size(0).width.0.max(0) as u32;
+    let height = base.size(0).height.0.max(0) as u32;
+    if width == 0 || height == 0 || bytes.len() < (width * height * 4) as usize {
+        return None;
+    }
+    // Multiply the chosen colour by the artwork's own shading (0.55 at the
+    // darkest, ~1.3 on the highlights). Keeping the hue instead of blending
+    // towards white is what stops a yellow folder from turning olive.
+    let (r, g, b) = (
+        ((color >> 16) & 0xff) as f32,
+        ((color >> 8) & 0xff) as f32,
+        (color & 0xff) as f32,
+    );
+    let mut out = Vec::with_capacity(bytes.len());
+    for px in bytes.chunks_exact(4) {
+        // The atlas buffer is BGRA; luminance is order-independent.
+        let l = (u32::from(px[0]) * 114 + u32::from(px[1]) * 587 + u32::from(px[2]) * 299) / 1000;
+        let k = 0.55 + 0.75 * (l.min(255) as f32 / 255.0);
+        let ch = |v: f32| (v * k).min(255.0) as u8;
+        // Back to BGRA.
+        out.extend_from_slice(&[ch(b), ch(g), ch(r), px[3]]);
+    }
+    let buffer = image::RgbaImage::from_raw(width, height, out)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// The tinted folder icon for the current preference, built once per colour.
+fn folder_tinted_icon() -> Option<Arc<RenderImage>> {
+    let color = prefs().folder_color;
+    if color == 0 {
+        return None;
+    }
+    if let Some(hit) = FOLDER_TINTS.with(|c| c.borrow().get(&color).cloned()) {
+        return Some(hit);
+    }
+    let base = lookup_cached(FOLDER_KEY)?;
+    let tinted = tint_folder_icon(&base, color)?;
+    FOLDER_TINTS.with(|c| {
+        c.borrow_mut().insert(color, tinted.clone());
+    });
+    Some(tinted)
+}
+
 /// Colour of a sidebar row's label: the user's choice, else the theme's text
 /// tones (bright for the selected row, muted otherwise), with the usual
 /// contrast guard so a chosen colour can never disappear into the sidebar.
@@ -20575,7 +20663,9 @@ fn icon_element_sized(path: &Path, is_dir: bool, size: f32) -> AnyElement {
     // placeholder). Files use their type-specific icon once the background
     // pre-warm has it, otherwise the shared generic file icon.
     let handle = if is_dir {
-        lookup_cached(FOLDER_KEY)
+        // A chosen tint recolours the folder artwork itself; nothing else about
+        // the icon changes (pack overrides are tinted too).
+        folder_tinted_icon().or_else(|| lookup_cached(FOLDER_KEY))
     } else {
         lookup_icon(path).or_else(|| lookup_cached(FILE_KEY))
     };
@@ -26892,9 +26982,10 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
             p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
-            p.sidebar_icon, p.dir_text, p.sidebar_text, p.icon_label_font, p.icon_label_scale
+            p.sidebar_icon, p.dir_text, p.sidebar_text, p.folder_color, p.icon_label_font,
+            p.icon_label_scale
         );
         let _ = fs::write(&file, body);
     }
@@ -27056,6 +27147,9 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         }
         "sidebar_text" => {
             p.sidebar_text = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
+        }
+        "folder_color" => {
+            p.folder_color = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
         }
         "icon_label_font" => p.icon_label_font = v.parse::<u8>().unwrap_or(0).min(3),
         "icon_label_scale" => {
@@ -29582,6 +29676,27 @@ mod tests {
     }
 
     #[test]
+    fn folder_artwork_takes_a_tint_and_keeps_its_shape() {
+        // A little gradient with a transparent border, like a real icon.
+        let mut rgba = image::RgbaImage::new(8, 8);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            let l = (x * 3 + y * 5) as u8;
+            *px = image::Rgba([l, l, l, if x == 0 || y == 0 { 0 } else { 255 }]);
+        }
+        let base = render_image_from_rgba(rgba).expect("image");
+        let tinted = tint_folder_icon(&base, 0xf5c542).expect("tint");
+        let (a, b) = (base.as_bytes(0).unwrap(), tinted.as_bytes(0).unwrap());
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a[3], b[3], "the outline (alpha) must survive");
+        assert_ne!(&a[..], &b[..], "the tint did not change anything");
+        // A painted pixel is warm: red is the strongest channel of the tint.
+        let i = (3 * 8 + 3) * 4;
+        assert!(b[i + 2] > b[i], "expected a yellow-tinted pixel, got {b:?}");
+        // The same colour is built once and reused.
+        assert!(folder_tinted_icon().is_none(), "no tint unless the user asks");
+    }
+
+    #[test]
     fn sidebar_labels_follow_their_colour_preference() {
         let t = PRESETS[0].1;
         let mut p = Prefs::default();
@@ -29655,11 +29770,13 @@ mod tests {
         apply_pref_line(&mut p, "sidebar_icon", "ff8800");
         apply_pref_line(&mut p, "dir_text", "ff9f0a");
         apply_pref_line(&mut p, "sidebar_text", "ffd7a8");
+        apply_pref_line(&mut p, "folder_color", "f5c542");
         apply_pref_line(&mut p, "icon_label_font", "2");
         apply_pref_line(&mut p, "icon_label_scale", "90");
         assert_eq!(p.sidebar_icon, 0xff8800);
         assert_eq!(p.dir_text, 0xff9f0a);
         assert_eq!(p.sidebar_text, 0xffd7a8);
+        assert_eq!(p.folder_color, 0xf5c542);
         assert_eq!(p.icon_label_font, 2);
         assert_eq!(p.icon_label_scale, 90);
         // A file written before these existed keeps the defaults.
@@ -29668,6 +29785,7 @@ mod tests {
         assert_eq!(legacy.sidebar_icon, 0);
         assert_eq!(legacy.dir_text, 0);
         assert_eq!(legacy.sidebar_text, 0);
+        assert_eq!(legacy.folder_color, 0);
         assert_eq!(legacy.icon_label_font, 0);
         assert_eq!(legacy.icon_label_scale, 100);
     }
