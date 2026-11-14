@@ -366,6 +366,8 @@ struct Prefs {
     groups_enabled: bool,
     /// Colour of the sidebar's navigation icons, 0 = follow the accent.
     sidebar_icon: u32,
+    /// Colour of folder names in the list, grid and columns, 0 = accent.
+    dir_text: u32,
     /// Typeface for the labels under the Icons grid: 0 system, 1 mono,
     /// 2 serif, 3 rounded.
     icon_label_font: u8,
@@ -415,6 +417,7 @@ impl Default for Prefs {
             palette_history: false,
             groups_enabled: false,
             sidebar_icon: 0,
+            dir_text: 0,
             icon_label_font: 0,
             icon_label_scale: 100,
             show_filter_button: true,
@@ -452,6 +455,7 @@ thread_local! {
         palette_history: false,
         groups_enabled: false,
         sidebar_icon: 0,
+        dir_text: 0,
         icon_label_font: 0,
         icon_label_scale: 100,
         show_filter_button: true,
@@ -1327,6 +1331,7 @@ enum ColorTarget {
     MenuBg,
     MenuText,
     SidebarIcon,
+    DirText,
 }
 
 /// The Settings window: a tabbed customization surface.
@@ -1515,6 +1520,11 @@ impl Settings {
                             ColorTarget::SidebarIcon => {
                                 let mut np = prefs();
                                 np.sidebar_icon = c;
+                                apply_prefs(np, cx);
+                            }
+                            ColorTarget::DirText => {
+                                let mut np = prefs();
+                                np.dir_text = c;
                                 apply_prefs(np, cx);
                             }
                             ColorTarget::MenuText => {
@@ -2715,8 +2725,19 @@ impl Settings {
                         "The symbols beside Favorites, disks and servers. 000000 keeps the theme accent.",
                         ColorTarget::SidebarIcon,
                         prefs().sidebar_icon,
-                        self.pref_color_row("navicon", prefs().sidebar_icon, cx).into_any_element(),
+                        self.pref_color_row("navicon", prefs().sidebar_icon, |p, c| p.sidebar_icon = c, cx)
+                            .into_any_element(),
                         self.hex_field(ColorTarget::SidebarIcon, prefs().sidebar_icon, cx)
+                            .into_any_element(),
+                    ),
+                    color_block(
+                        "Folder names",
+                        "The name of folders in the list, icon and column views. 000000 keeps the theme accent.",
+                        ColorTarget::DirText,
+                        prefs().dir_text,
+                        self.pref_color_row("dirname", prefs().dir_text, |p, c| p.dir_text = c, cx)
+                            .into_any_element(),
+                        self.hex_field(ColorTarget::DirText, prefs().dir_text, cx)
                             .into_any_element(),
                     ),
                 ],
@@ -3005,8 +3026,14 @@ impl Settings {
             .child(div().flex_none().flex().items_center().gap_1().children(chips))
     }
 
-    /// Like [`color_row`] but writes a preference (the sidebar icon colour).
-    fn pref_color_row(&self, tag: &'static str, current: u32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Like [`color_row`] but writes a preference (sidebar icons, folder names).
+    fn pref_color_row(
+        &self,
+        tag: &'static str,
+        current: u32,
+        set: fn(&mut Prefs, u32),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = theme();
         let mut swatches: Vec<AnyElement> = Vec::new();
         for c in palette_colors() {
@@ -3024,7 +3051,7 @@ impl Settings {
                     .hover(|s| s.border_color(rgb(t.accent)))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let mut np = prefs();
-                        np.sidebar_icon = c;
+                        set(&mut np, c);
                         apply_prefs(np, cx);
                         cx.notify();
                     }))
@@ -17842,6 +17869,21 @@ fn symbol_glyph(name: &str) -> &'static str {
     }
 }
 
+/// Colour of a folder's name in the file views: the user's choice, else the
+/// theme accent, with the same contrast guard as the sidebar icons (a colour
+/// that vanishes on the row background falls back to the normal text tone).
+fn dir_name_color(t: &Theme) -> u32 {
+    let chosen = prefs().dir_text;
+    let base = if chosen != 0 { chosen } else { t.accent };
+    // Gauged against the normal row: the selected tint would reject accents
+    // that read perfectly well most of the time (Nord, Dracula, …).
+    if contrast(base, t.bg) >= 3.0 {
+        base
+    } else {
+        t.text
+    }
+}
+
 /// A rasterised, tinted SF Symbol. Cached per name + pixel size + colour: the
 /// cache holds a handful of entries per theme, not one per frame.
 fn symbol_image(name: &str, px: f32, color: u32) -> Option<Arc<RenderImage>> {
@@ -19983,7 +20025,7 @@ fn file_row(
 ) -> impl IntoElement {
     let t = theme();
     let kind = kind_label(name, is_dir);
-    let name_color = if is_dir { t.accent } else { t.text };
+    let name_color = if is_dir { dir_name_color(&t) } else { t.text };
     let meta_color = rgb(t.text_muted);
     // The name element: an editable field while renaming, else the label.
     let name_el: AnyElement = match &rename_text {
@@ -20214,7 +20256,7 @@ fn icon_cell(
                 .truncate()
                 .text_center()
                 .text_size(px(icon_label_px(icon_px)))
-                .text_color(rgb(if is_dir { t.accent } else { t.text }))
+                .text_color(rgb(if is_dir { dir_name_color(&t) } else { t.text }))
                 .when_some(icon_label_font(), |d, family| d.font_family(family))
                 .child(name),
         )
@@ -20274,7 +20316,7 @@ fn column_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(rgb(if is_dir { t.accent } else { t.text }))
+                .text_color(rgb(if is_dir { dir_name_color(&t) } else { t.text }))
                 .child(name.to_string()),
         )
         .when(is_dir, |r| {
@@ -26816,9 +26858,9 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
             p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
-            p.sidebar_icon, p.icon_label_font, p.icon_label_scale
+            p.sidebar_icon, p.dir_text, p.icon_label_font, p.icon_label_scale
         );
         let _ = fs::write(&file, body);
     }
@@ -26974,6 +27016,9 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         "groups_enabled" => p.groups_enabled = on,
         "sidebar_icon" => {
             p.sidebar_icon = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
+        }
+        "dir_text" => {
+            p.dir_text = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
         }
         "icon_label_font" => p.icon_label_font = v.parse::<u8>().unwrap_or(0).min(3),
         "icon_label_scale" => {
@@ -29482,6 +29527,24 @@ mod tests {
     }
 
     #[test]
+    fn folder_name_colour_follows_the_preference_and_stays_readable() {
+        let t = PRESETS[0].1;
+        let mut p = Prefs::default();
+        set_active_prefs(p);
+        assert_eq!(dir_name_color(&t), t.accent, "folders are accent-coloured by default");
+        // A chosen colour is used on the row and on a selected row...
+        p.dir_text = 0xff9f0a;
+        set_active_prefs(p);
+        assert_eq!(dir_name_color(&t), 0xff9f0a);
+        // ...but one that disappears into the background falls back to the text.
+        p.dir_text = t.bg;
+        set_active_prefs(p);
+        assert_eq!(dir_name_color(&t), t.text);
+        // Files keep the plain text colour; only folders use this.
+        set_active_prefs(Prefs::default());
+    }
+
+    #[test]
     fn an_illegible_custom_menu_text_falls_back_to_the_theme() {
         // The case that prompted this: black text stored for a dark menu.
         let mut ms = MenuStyle { bg: 0x3c3c3c, text: 0x000000, opacity: 100, font_px: 14.0, custom: true };
@@ -29533,15 +29596,18 @@ mod tests {
     fn new_preferences_round_trip_through_the_parser() {
         let mut p = Prefs::default();
         apply_pref_line(&mut p, "sidebar_icon", "ff8800");
+        apply_pref_line(&mut p, "dir_text", "ff9f0a");
         apply_pref_line(&mut p, "icon_label_font", "2");
         apply_pref_line(&mut p, "icon_label_scale", "90");
         assert_eq!(p.sidebar_icon, 0xff8800);
+        assert_eq!(p.dir_text, 0xff9f0a);
         assert_eq!(p.icon_label_font, 2);
         assert_eq!(p.icon_label_scale, 90);
         // A file written before these existed keeps the defaults.
         let mut legacy = Prefs::default();
         apply_pref_line(&mut legacy, "thumbs", "true");
         assert_eq!(legacy.sidebar_icon, 0);
+        assert_eq!(legacy.dir_text, 0);
         assert_eq!(legacy.icon_label_font, 0);
         assert_eq!(legacy.icon_label_scale, 100);
     }
