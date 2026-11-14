@@ -9,7 +9,7 @@
 //! highlighted. State lives in ~/Library/Application Support/Shuffle/.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -385,6 +385,13 @@ struct Prefs {
     show_hidden: bool,
     /// Open Settings as a tab in the main window instead of its own window.
     settings_in_tab: bool,
+    /// Show real thumbnails for pictures and videos in the Icons view.
+    thumbs: bool,
+    /// Also use folder cover art (`folder.jpg`, `cover.png`, …) and custom
+    /// macOS folder icons instead of the generic folder icon.
+    thumbs_covers: bool,
+    /// Also generate poster frames for video files.
+    thumbs_video: bool,
 }
 
 impl Default for Prefs {
@@ -409,6 +416,11 @@ impl Default for Prefs {
             palette_opacity: 92,
             show_hidden: false,
             settings_in_tab: false,
+            // Off by default: Shuffle's historical look is type icons, and
+            // thumbnails cost background work in every folder visited.
+            thumbs: false,
+            thumbs_covers: true,
+            thumbs_video: true,
         }
     }
 }
@@ -438,6 +450,9 @@ thread_local! {
         palette_opacity: 92,
         show_hidden: false,
         settings_in_tab: false,
+        thumbs: false,
+        thumbs_covers: true,
+        thumbs_video: true,
     }) };
 }
 
@@ -458,9 +473,21 @@ fn set_active_prefs(p: Prefs) {
 
 /// Apply prefs everywhere: update the render copy, persist, store in the global.
 fn apply_prefs(p: Prefs, cx: &mut App) {
+    let before = prefs();
     SHOW_HIDDEN.store(p.show_hidden, Ordering::Relaxed);
     set_active_prefs(p);
     save_prefs(&p);
+    // Thumbnail settings invalidate what's already decoded: turning the feature
+    // off must stop showing artwork *and* free the memory now, not on the next
+    // restart. Changing which kinds are allowed does the same (a cover cached
+    // while covers were on would otherwise linger).
+    if !p.thumbs {
+        thumb_cache_clear();
+        clear_thumb_wanted(None);
+    } else if p.thumbs_covers != before.thumbs_covers || p.thumbs_video != before.thumbs_video {
+        thumb_cache_clear();
+        clear_thumb_wanted(None);
+    }
     cx.set_global(PrefsGlobal(p));
     cx.refresh_windows();
 }
@@ -1320,7 +1347,7 @@ fn tab_sections(tab: usize) -> &'static [&'static str] {
             "Software Update",
             "Developer",
         ],
-        2 => &["Theme", "Colors", "Menu", "App Icon", "Icon Pack"],
+        2 => &["Theme", "Colors", "Menu", "App Icon", "Icon Pack", "Thumbnails"],
         _ => &[],
     }
 }
@@ -2740,6 +2767,67 @@ impl Settings {
                 Some("Replace macOS file icons with your own image set."),
                 vec![icon_pack_row],
             ),
+            settings_section(
+                "Thumbnails",
+                Some(
+                    "Real artwork instead of type icons in the Icons view. Generated locally by macOS, kept in memory, and never written next to your files.",
+                ),
+                vec![
+                    toggle_row(
+                        "tg-thumbs",
+                        "Show thumbnails",
+                        "Pictures and videos show their own preview in the Icons grid. Everything else keeps its usual icon.",
+                        prefs().thumbs,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.thumbs = !np.thumbs;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row_enabled(
+                        "tg-thumbs-covers",
+                        "Folder cover art",
+                        "Give a folder the artwork it contains: folder.jpg / png, cover.jpg / png, or poster.jpg / png at its root, or its custom Finder icon (which wins).",
+                        prefs().thumbs_covers,
+                        prefs().thumbs,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.thumbs_covers = !np.thumbs_covers;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row_enabled(
+                        "tg-thumbs-video",
+                        "Video thumbnails",
+                        "Use a poster frame for video files instead of the generic movie icon. Extracted by macOS without decoding the whole file.",
+                        prefs().thumbs_video,
+                        prefs().thumbs,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.thumbs_video = !np.thumbs_video;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    div()
+                        .pt_1()
+                        .child(reset_button(
+                            "clear-thumb-cache",
+                            "Clear Thumbnail Cache",
+                            cx.listener(|_, _: &ClickEvent, _, cx| {
+                                thumb_cache_clear();
+                                clear_thumb_wanted(None);
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                ],
+            ),
             div()
                 .pt_1()
                 .child(reset_button(
@@ -3250,6 +3338,19 @@ fn toggle_row(
     on: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    toggle_row_enabled(id, title, desc, on, true, on_click)
+}
+
+/// A toggle row that can be shown as *unavailable* (dimmed, inert) — used for
+/// the thumbnail sub-options while the master switch is off.
+fn toggle_row_enabled(
+    id: &'static str,
+    title: &str,
+    desc: &str,
+    on: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let t = theme();
     // The pill switch.
     let knob = div()
@@ -3260,17 +3361,26 @@ fn toggle_row(
         .h(px(16.0))
         .rounded_full()
         .bg(rgb(0xffffff));
-    let switch = div()
+    let mut switch = div()
         .id(id)
         .flex_none()
         .relative()
         .w(px(38.0))
         .h(px(20.0))
         .rounded_full()
-        .cursor_pointer()
-        .bg(if on { rgb(t.accent) } else { rgb(t.surface) })
-        .child(knob)
-        .on_click(on_click);
+        .bg(if !enabled {
+            rgb(t.surface)
+        } else if on {
+            rgb(t.accent)
+        } else {
+            rgb(t.surface)
+        })
+        .child(knob);
+    if enabled {
+        switch = switch
+            .cursor_pointer()
+            .on_click(on_click);
+    }
 
     div()
         .w_full()
@@ -3285,7 +3395,7 @@ fn toggle_row(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_color(rgb(t.text)).child(title.to_string()))
+                .child(div().text_color(if enabled { rgb(t.text) } else { rgb(t.text_muted) }).child(title.to_string()))
                 .child(
                     div()
                         .text_xs()
@@ -4444,6 +4554,42 @@ impl Shuffle {
         // the main thread, and each affected pane/column is re-listed. The
         // reload re-applies the tab's sort and any active filter, so new files
         // land in the right spot immediately.
+        // Thumbnails come back from the worker threads over this channel. They
+        // are coalesced into one repaint per burst: a folder's worth of results
+        // arriving at once shouldn't trigger one layout per image.
+        let (thumb_tx, mut thumb_rx) = futures::channel::mpsc::unbounded::<ThumbMsg>();
+        let _ = THUMB_TX.set(thumb_tx);
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(first) = thumb_rx.next().await {
+                let mut batch = vec![first];
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                while let Ok(msg) = thumb_rx.try_recv() {
+                    batch.push(msg);
+                }
+                let mut custom: Vec<ThumbKey> = Vec::new();
+                for msg in batch {
+                    match msg {
+                        ThumbMsg::Ready(key, image) => thumb_cache_insert(key, image),
+                        ThumbMsg::CustomIcon(key) => custom.push(key),
+                    }
+                }
+                if this
+                    .update(cx, |this, cx| {
+                        for key in custom {
+                            this.build_custom_folder_icon(key, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let (fs_tx, mut fs_rx) = futures::channel::mpsc::unbounded::<FsBatch>();
         let watcher = FolderWatcher::spawn(fs_tx);
         let covered = watcher.as_ref().map(|w| w.covered.clone());
@@ -5317,6 +5463,9 @@ impl Shuffle {
         // switching back to Icons restores the size the user last chose there.
         self.tab_mut(pane).view = mode;
         self.zoom_wheel[pane.min(1)].reset();
+        // Leaving Icons: stop treating the old rows as "still visible" so
+        // queued thumbnails are dropped instead of generated.
+        clear_thumb_wanted(Some(pane));
         // Gallery needs a focused item + its preview to show something at once.
         if mode == ViewMode::Gallery {
             let sel = self.tab(pane).anchor.clone().or_else(|| {
@@ -5389,6 +5538,37 @@ impl Shuffle {
         let row = entry / cols;
         self.tab(pane).scroll_handle.scroll_to_item_strict(row, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    // ----- media thumbnails -----
+
+    /// Enqueue thumbnails for the rows a pane is drawing right now. Visible
+    /// rows only: this is what keeps a 10 000-file folder from generating
+    /// anything until the user scrolls to it.
+    fn queue_visible_thumbs(&self, pane: usize, jobs: Vec<ThumbJob>) {
+        queue_thumb_jobs(pane, jobs);
+    }
+
+    /// Build a folder's **custom Finder icon**. AppKit's icon rendering must
+    /// happen on the main thread, which is why this case comes back from the
+    /// worker; the decode/resize stays off it.
+    fn build_custom_folder_icon(&mut self, key: ThumbKey, cx: &mut Context<Self>) {
+        if thumb_cached(&key).is_some() {
+            return;
+        }
+        let Some(tiff) = icon_tiff_px(&key.path, key.px as f32) else {
+            thumb_cache_insert(key, None);
+            return;
+        };
+        let px = key.px;
+        cx.spawn(async move |this, cx| {
+            let image = cx
+                .background_spawn(async move { decode_icon_px(&tiff, px) })
+                .await;
+            thumb_cache_insert(key.clone(), image);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn new_folder(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -16217,6 +16397,10 @@ impl Shuffle {
                         } else {
                             tab.entries.len()
                         };
+                        let prefs = prefs();
+                        let thumbs_on = prefs.thumbs;
+                        let thumb_px = thumb_bucket(icon_px);
+                        let mut wanted: Vec<ThumbJob> = Vec::new();
                         let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
                         for row in range {
                             let mut cells: Vec<AnyElement> = Vec::with_capacity(cols);
@@ -16233,9 +16417,37 @@ impl Shuffle {
                                 let target = base_dir.join(&name);
                                 let selected = tab.selection.contains(&target);
                                 let ctx_active = this.is_ctx_target(&target);
-                                cells.push(icon_cell(pane, name, target, is_dir, selected, ctx_active, cell_w, icon_px, cx));
+                                // Cached only: generation is requested below,
+                                // once per visible range, never during paint.
+                                let thumb = if thumbs_on {
+                                    let key = ThumbKey {
+                                        path: target.clone(),
+                                        mtime: entry.modified,
+                                        size: entry.size,
+                                        px: thumb_px,
+                                    };
+                                    let image = thumb_cached(&key);
+                                    if image.is_none() {
+                                        wanted.push(ThumbJob {
+                                            key,
+                                            is_dir,
+                                            covers: prefs.thumbs_covers,
+                                            video: prefs.thumbs_video,
+                                        });
+                                    }
+                                    image
+                                } else {
+                                    None
+                                };
+                                cells.push(icon_cell(
+                                    pane, name, target, is_dir, selected, ctx_active, cell_w, icon_px,
+                                    thumb, cx,
+                                ));
                             }
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
+                        }
+                        if thumbs_on {
+                            this.queue_visible_thumbs(pane, wanted);
                         }
                         out
                     }),
@@ -17484,8 +17696,13 @@ fn ctx_disabled(label: &'static str) -> impl IntoElement {
 fn is_image(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
-        Some("jpg" | "jpeg" | "png" | "gif" | "heic" | "heif" | "tiff" | "tif" | "bmp" | "webp")
+        Some("jpg" | "jpeg" | "png" | "gif" | "heic" | "heif" | "tiff" | "tif" | "bmp" | "webp" | "avif")
     )
+}
+
+/// Whether `path` is a video container (poster frames come from QuickLook).
+fn is_video(path: &Path) -> bool {
+    media_kind(path) == Some(true)
 }
 
 /// Whether `path` is a PDF.
@@ -19356,6 +19573,7 @@ fn icon_cell(
     ctx_active: bool,
     cell_w: f32,
     icon_px: f32,
+    thumb: Option<Arc<RenderImage>>,
     cx: &Context<Shuffle>,
 ) -> AnyElement {
     let t = theme();
@@ -19410,7 +19628,17 @@ fn icon_cell(
                 .h(px(icon_px + 4.0))
                 .flex()
                 .items_center()
-                .child(icon_element_sized(&target, is_dir, icon_px)),
+                .child(match thumb {
+                    // A thumbnail fills the same square the type icon used, so
+                    // nothing moves when it arrives. `Contain` keeps photos and
+                    // vertical covers undistorted.
+                    Some(image) => img(ImageSource::Render(image))
+                        .w(px(icon_px))
+                        .h(px(icon_px))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None => icon_element_sized(&target, is_dir, icon_px),
+                }),
         )
         .child(
             // Centred under the icon, like Finder's icon view: left-aligned
@@ -21211,6 +21439,12 @@ fn sidebar_icon(key: &str, size: f32) -> AnyElement {
 /// icon once into a 128px bitmap and serialize only that — a few ms. Touches
 /// AppKit, so it must run on the main thread.
 fn icon_tiff(path: &Path) -> Option<Vec<u8>> {
+    icon_tiff_px(path, 128.0)
+}
+
+/// Same as [`icon_tiff`] but at an explicit square size (thumbnails ask for the
+/// size they will be drawn at, so a big icon isn't downscaled twice).
+fn icon_tiff_px(path: &Path, px: f32) -> Option<Vec<u8>> {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let path_str = path.to_str()?;
@@ -21218,12 +21452,13 @@ fn icon_tiff(path: &Path) -> Option<Vec<u8>> {
     let ns_path = NSString::from_str(path_str);
     let image: objc2::rc::Retained<NSImage> = workspace.iconForFile(&ns_path);
 
+    let side = px.max(16.0).round() as isize;
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut(),
-            128,
-            128,
+            side,
+            side,
             8,
             4,
             true,
@@ -21236,7 +21471,8 @@ fn icon_tiff(path: &Path) -> Option<Vec<u8>> {
     let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(Some(&ctx));
-    let dst = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(128.0, 128.0));
+    let s = side as f64;
+    let dst = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(s, s));
     let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
     image.drawInRect_fromRect_operation_fraction(dst, zero, NSCompositingOperation::Copy, 1.0);
     NSGraphicsContext::restoreGraphicsState_class();
@@ -21251,11 +21487,20 @@ fn icon_tiff(path: &Path) -> Option<Vec<u8>> {
 /// Decode TIFF icon bytes and convert to a 128px GPUI image. Pure CPU (the
 /// expensive part — the large TIFF decode), safe to run off the main thread.
 fn decode_icon(tiff: &[u8]) -> Option<Arc<RenderImage>> {
+    decode_icon_px(tiff, 128)
+}
+
+/// Decode icon bytes into a `px` square GPUI image. Pure CPU, safe off-thread.
+fn decode_icon_px(tiff: &[u8], px: u32) -> Option<Arc<RenderImage>> {
     let decoded = image::load_from_memory(tiff).ok()?;
-    // 128px stays crisp in the Icons/Gallery views; the GPU downscales cleanly
-    // to 16px in list view. One cached icon per file type.
-    let decoded = decoded.resize_exact(128, 128, image::imageops::FilterType::Lanczos3);
-    let rgba = decoded.to_rgba8();
+    // The GPU downscales cleanly to 16px in list view, so one size per use.
+    let decoded = decoded.resize_exact(px.max(16), px.max(16), image::imageops::FilterType::Lanczos3);
+    render_image_from_rgba(decoded.to_rgba8())
+}
+
+/// Convert a decoded RGBA image into the BGRA buffer GPUI's `RenderImage`
+/// expects. Pure CPU, safe off-thread.
+fn render_image_from_rgba(rgba: image::RgbaImage) -> Option<Arc<RenderImage>> {
     let (w, h) = rgba.dimensions();
     let mut raw = rgba.into_raw();
     // RenderImage expects BGRA; the decoded buffer is RGBA, so swap R and B.
@@ -21272,6 +21517,357 @@ fn decode_icon(tiff: &[u8]) -> Option<Arc<RenderImage>> {
 fn build_macos_icon(path: &Path) -> Option<Arc<RenderImage>> {
     let tiff = icon_tiff(path)?;
     decode_icon(&tiff)
+}
+
+// ----- media thumbnails -----------------------------------------------------
+//
+// Real artwork for pictures and videos in the Icons view, plus folder cover art
+// and custom Finder folder icons. Opt-in (Prefs::thumbs, off by default) and
+// never in the file's way: generation happens on background threads through
+// macOS QuickLook, results live only in a byte-bounded in-memory cache, and a
+// missing or failed thumbnail simply leaves Shuffle's usual type icon.
+//
+// The design follows what the app already does for type icons (`ICON_CACHE` +
+// `prewarm_icons`), with three differences that browsing a photo folder needs:
+// work is keyed by file version so edits show up, only what is on screen is
+// requested, and results for rows that scrolled away are dropped.
+
+/// Memory budget for decoded thumbnails (RGBA, so 4 bytes per pixel).
+const THUMB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Background threads turning files into thumbnails. Kept small: QuickLook can
+/// take a while on a network volume and the point is to stay off the UI thread,
+/// not to saturate the disk.
+const THUMB_WORKERS: usize = 3;
+/// Most jobs waiting at once; beyond this the oldest requests are dropped (they
+/// are almost certainly rows the user already scrolled past).
+const THUMB_QUEUE_MAX: usize = 512;
+
+/// The square resolution a thumbnail is generated at. Buckets (not exact pixel
+/// sizes) mean the zoom levels reuse each other's work instead of re-asking
+/// QuickLook for a few pixels more.
+fn thumb_bucket(icon_px: f32) -> u32 {
+    // Icons S (40 px), M (52 px) and L (76 px) → 64 / 128 / 192.
+    if icon_px <= 48.0 {
+        64
+    } else if icon_px <= 64.0 {
+        128
+    } else {
+        192
+    }
+}
+
+/// One cached thumbnail, addressed by file, version and target size. `mtime`
+/// and `size` come from the listing entry (no extra `stat` per frame); a file
+/// edited in place gets a new key and a fresh thumbnail.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct ThumbKey {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    size: u64,
+    px: u32,
+}
+
+/// What a worker should make of a path.
+#[derive(Clone, Debug)]
+struct ThumbJob {
+    key: ThumbKey,
+    is_dir: bool,
+    /// Folder cover art / custom Finder icons allowed for this job.
+    covers: bool,
+    /// Video posters allowed for this job.
+    video: bool,
+}
+
+/// A finished job. `CustomIcon` means the folder carries a Finder custom icon,
+/// which only AppKit can render and therefore has to be built on the UI thread.
+enum ThumbMsg {
+    Ready(ThumbKey, Option<Arc<RenderImage>>),
+    CustomIcon(ThumbKey),
+}
+
+struct ThumbEntry {
+    image: Option<Arc<RenderImage>>,
+    /// Last use, for eviction.
+    tick: u64,
+    bytes: usize,
+}
+
+/// Thumbnails kept in memory, capped by total decoded size rather than by
+/// count: 64 small icons and 64 large ones are very different amounts of RAM.
+struct ThumbCache {
+    map: HashMap<ThumbKey, ThumbEntry>,
+    tick: u64,
+    bytes: usize,
+    budget: usize,
+}
+
+impl ThumbCache {
+    fn new(budget: usize) -> Self {
+        ThumbCache { map: HashMap::new(), tick: 0, bytes: 0, budget }
+    }
+
+    /// Cached value for `key`; `None` means "not cached" (a cached failure is
+    /// `Some(None)`, so a broken file isn't retried on every frame).
+    fn get(&mut self, key: &ThumbKey) -> Option<Option<Arc<RenderImage>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(key).map(|e| {
+            e.tick = tick;
+            e.image.clone()
+        })
+    }
+
+    fn insert(&mut self, key: ThumbKey, image: Option<Arc<RenderImage>>) {
+        let bytes = image
+            .as_ref()
+            .map(|img| {
+                let s = img.size(0);
+                (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
+            })
+            .unwrap_or(0);
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.tick += 1;
+        self.bytes += bytes;
+        self.map.insert(key, ThumbEntry { image, tick: self.tick, bytes });
+        // Evict least-recently-used entries until the budget is respected.
+        while self.bytes > self.budget && !self.map.is_empty() {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(e) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+}
+
+thread_local! {
+    static THUMB_CACHE: RefCell<ThumbCache> = RefCell::new(ThumbCache::new(THUMB_BUDGET_BYTES));
+}
+
+/// Read a thumbnail for `key` from the cache. Never generates: safe (and cheap)
+/// to call from `render` for every visible cell.
+fn thumb_cached(key: &ThumbKey) -> Option<Arc<RenderImage>> {
+    THUMB_CACHE.with(|c| c.borrow_mut().get(key)).flatten()
+}
+
+fn thumb_cache_insert(key: ThumbKey, image: Option<Arc<RenderImage>>) {
+    THUMB_CACHE.with(|c| c.borrow_mut().insert(key, image));
+}
+
+fn thumb_cache_clear() {
+    THUMB_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Thumbnails currently worth generating, per pane. Replaced wholesale each
+/// time a pane paints its Icons view, so scrolling invalidates stale work
+/// without a cancel token per request.
+#[derive(Default)]
+struct ThumbQueue {
+    jobs: VecDeque<ThumbJob>,
+    queued: HashSet<ThumbKey>,
+    wanted: [HashSet<ThumbKey>; 2],
+}
+
+static THUMB_QUEUE: OnceLock<(Mutex<ThumbQueue>, Condvar)> = OnceLock::new();
+/// Results from the workers back to the UI. Only the main thread inserts into
+/// the cache, so no locking is needed around the images themselves.
+static THUMB_TX: OnceLock<futures::channel::mpsc::UnboundedSender<ThumbMsg>> = OnceLock::new();
+
+fn thumb_queue() -> &'static (Mutex<ThumbQueue>, Condvar) {
+    THUMB_QUEUE.get_or_init(|| (Mutex::new(ThumbQueue::default()), Condvar::new()))
+}
+
+/// Start the workers once, on first use. If they ever can't be spawned the
+/// feature simply stays empty (icons keep showing).
+fn thumb_workers_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for i in 0..THUMB_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("shuffle-thumb-{i}"))
+                .spawn(thumb_worker_loop);
+        }
+    });
+}
+
+fn thumb_worker_loop() {
+    let (lock, cvar) = thumb_queue();
+    loop {
+        let job = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let Some(job) = q.jobs.pop_front() else {
+                    q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                q.queued.remove(&job.key);
+                // Scrolled away, view changed, or the feature was turned off:
+                // drop it before spending a QuickLook call on it.
+                if q.wanted[0].contains(&job.key) || q.wanted[1].contains(&job.key) {
+                    break job;
+                }
+            }
+        };
+        let msg = generate_thumb(job);
+        if let Some(tx) = THUMB_TX.get() {
+            if tx.unbounded_send(msg).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Turn one job into an image (or a "needs the main thread" answer). Runs on a
+/// worker thread: no AppKit, only QuickLook and the image decoder.
+fn generate_thumb(job: ThumbJob) -> ThumbMsg {
+    let ThumbJob { key, is_dir, covers, video } = job;
+    if is_dir {
+        if !covers {
+            return ThumbMsg::Ready(key, None);
+        }
+        // A Finder custom icon is something the user deliberately chose, so it
+        // outranks any cover file found in the folder.
+        if has_custom_icon(&key.path) {
+            return ThumbMsg::CustomIcon(key);
+        }
+        let image = find_folder_cover(&key.path).and_then(|cover| decode_cover(&cover, key.px));
+        return ThumbMsg::Ready(key, image);
+    }
+    if !is_image(&key.path) && !(video && is_video(&key.path)) {
+        return ThumbMsg::Ready(key, None);
+    }
+    let image = ql_thumbnail_timeout(&key.path, f64::from(key.px), THUMB_QL_TIMEOUT);
+    ThumbMsg::Ready(key, image)
+}
+
+/// How long a worker waits for QuickLook before giving up on one file. Note
+/// this is a *logical* timeout: `cancelRequest` asks QuickLook to stop, but the
+/// framework does not promise to interrupt work already in progress, so a
+/// wedged call can still hold its worker until it returns on its own.
+const THUMB_QL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Replace what a pane considers worth generating, and enqueue the missing
+/// keys (visible rows first — `jobs` is built in reading order).
+fn queue_thumb_jobs(pane: usize, jobs: Vec<ThumbJob>) {
+    let slot = pane.min(1);
+    thumb_workers_start();
+    let (lock, cvar) = thumb_queue();
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    q.wanted[slot].clear();
+    for job in jobs {
+        q.wanted[slot].insert(job.key.clone());
+        if q.queued.contains(&job.key) {
+            continue;
+        }
+        // Queue full: drop the oldest pending request (the user has moved on).
+        if q.jobs.len() >= THUMB_QUEUE_MAX {
+            if let Some(dropped) = q.jobs.pop_back() {
+                q.queued.remove(&dropped.key);
+            }
+        }
+        q.queued.insert(job.key.clone());
+        q.jobs.push_back(job);
+    }
+    cvar.notify_all();
+}
+
+/// Forget a pane's visible set (view change, navigation, feature turned off).
+fn clear_thumb_wanted(pane: Option<usize>) {
+    let (lock, _) = thumb_queue();
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match pane {
+        Some(p) => q.wanted[p.min(1)].clear(),
+        None => {
+            q.wanted[0].clear();
+            q.wanted[1].clear();
+            q.jobs.clear();
+            q.queued.clear();
+        }
+    }
+}
+
+/// Files that count as folder cover art, best first. Deliberately a fixed,
+/// documented order rather than "any image": the folder's own artwork beats a
+/// generic poster, and the choice never depends on directory iteration order.
+const FOLDER_COVER_NAMES: &[&str] = &[
+    "folder.jpg", "folder.png", "cover.jpg", "cover.png", "poster.jpg", "poster.png",
+];
+
+/// Find a cover image **at the root** of `dir` (never recursively). One
+/// directory read answers all six candidates and matches case-insensitively,
+/// as macOS volumes usually are.
+fn find_folder_cover(dir: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut by_name: HashMap<String, PathBuf> = HashMap::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if FOLDER_COVER_NAMES.contains(&name.as_str()) {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                by_name.entry(name).or_insert_with(|| entry.path());
+            }
+        }
+    }
+    FOLDER_COVER_NAMES.iter().find_map(|n| by_name.get(*n).cloned())
+}
+
+/// Decode a cover image for the grid, fitted inside `px` without stretching
+/// (film posters stay vertical).
+fn decode_cover(path: &Path, px: u32) -> Option<Arc<RenderImage>> {
+    let bytes = fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let fitted = img.resize(px.max(16), px.max(16), image::imageops::FilterType::Lanczos3);
+    render_image_from_rgba(fitted.to_rgba8())
+}
+
+/// Whether a folder carries a Finder custom icon. Finder marks this two ways,
+/// and both are cheap filesystem reads (safe off the main thread):
+/// an `Icon\r` file, and the `kHasCustomIcon` bit in its Finder info.
+fn has_custom_icon(dir: &Path) -> bool {
+    if dir.join("Icon\r").is_file() {
+        return true;
+    }
+    finderinfo_custom_icon(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn finderinfo_custom_icon(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = [0u8; 32];
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            b"com.apple.FinderInfo\0".as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+            0,
+        )
+    };
+    // FinderInfo is 16 bytes of FileInfo then 16 of ExtendedFileInfo; the
+    // finder flags sit at offset 8 and kHasCustomIcon is 0x0400 (big-endian),
+    // i.e. bit 0x04 of byte 8.
+    n >= 32 && buf[8] & 0x04 != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn finderinfo_custom_icon(_dir: &Path) -> bool {
+    false
 }
 
 thread_local! {
@@ -21840,6 +22436,14 @@ fn archive_listing(path: &Path, name: &str) -> Option<PreviewContent> {
 /// frames, PDFs, Office/iWork docs, fonts, 3D…). Blocks the calling (worker)
 /// thread until QuickLook answers, at most a few seconds.
 fn ql_thumbnail(path: &Path, max_px: f64) -> Option<Arc<RenderImage>> {
+    ql_thumbnail_timeout(path, max_px, Duration::from_secs(8))
+}
+
+/// Same as [`ql_thumbnail`] with an explicit wait. QuickLook answers on its own
+/// queue; this blocks the caller until it does (or the wait expires). The
+/// timeout protects the caller's thread, it does not guarantee the framework
+/// stops working — hence the workers are separate from the UI thread.
+fn ql_thumbnail_timeout(path: &Path, max_px: f64, timeout: Duration) -> Option<Arc<RenderImage>> {
     use objc2_quick_look_thumbnailing::{
         QLThumbnailGenerationRequest, QLThumbnailGenerationRequestRepresentationTypes, QLThumbnailGenerator,
         QLThumbnailRepresentation,
@@ -21868,7 +22472,7 @@ fn ql_thumbnail(path: &Path, max_px: f64) -> Option<Arc<RenderImage>> {
         );
         let gen = QLThumbnailGenerator::sharedGenerator();
         gen.generateBestRepresentationForRequest_completionHandler(&req, &handler);
-        match rx.recv_timeout(Duration::from_secs(8)) {
+        match rx.recv_timeout(timeout) {
             Ok(Some((bgra, w, h))) => {
                 let buffer = image::RgbaImage::from_raw(w, h, bgra)?;
                 Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
@@ -25213,8 +25817,8 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\n",
-            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\n",
+            p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video
         );
         let _ = fs::write(&file, body);
     }
@@ -25342,41 +25946,50 @@ fn load_prefs() -> Prefs {
                 let Some((k, v)) = line.split_once('=') else {
                     continue;
                 };
-                let on = v.trim() == "true";
-                match k.trim() {
-                    "terminal" => p.terminal = on,
-                    "term_history" => p.term_history = on,
-                    "preview" => p.preview = on,
-                    "preview_pages" => p.preview_pages = on,
-                    "info" => p.info = on,
-                    "show_parent" => p.show_parent = on,
-                    "sidebar_collapsed" => p.sidebar_collapsed = on,
-                    "recent_limit" => {
-                        if let Ok(n) = v.trim().parse::<usize>() {
-                            p.recent_limit = n.min(RECENTS_CAP);
-                        }
-                    }
-                    "palette_history" => p.palette_history = on,
-                    "groups_enabled" => p.groups_enabled = on,
-                    "show_filter_button" => p.show_filter_button = on,
-                    "show_fps" => p.show_fps = on,
-                    "script_actions" => p.script_actions = on,
-                    "ssh_use_system" => p.ssh_use_system = on,
-                    "ssh_configured" => p.ssh_configured = on,
-                    "waterfall" => p.waterfall = on,
-                    "show_hidden" => p.show_hidden = on,
-                    "settings_in_tab" => p.settings_in_tab = on,
-                    "palette_opacity" => {
-                        if let Ok(n) = v.trim().parse::<u8>() {
-                            p.palette_opacity = n.clamp(20, 100);
-                        }
-                    }
-                    _ => {}
-                }
+                apply_pref_line(&mut p, k.trim(), v.trim());
             }
         }
     }
     p
+}
+
+/// Apply one `prefs.txt` entry. Unknown keys are ignored, so an old file keeps
+/// working and a file written by a newer Shuffle never resets anything here.
+fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
+    let on = v == "true";
+    match k {
+        "terminal" => p.terminal = on,
+        "term_history" => p.term_history = on,
+        "preview" => p.preview = on,
+        "preview_pages" => p.preview_pages = on,
+        "info" => p.info = on,
+        "show_parent" => p.show_parent = on,
+        "sidebar_collapsed" => p.sidebar_collapsed = on,
+        "recent_limit" => {
+            if let Ok(n) = v.parse::<usize>() {
+                p.recent_limit = n.min(RECENTS_CAP);
+            }
+        }
+        "palette_history" => p.palette_history = on,
+        "groups_enabled" => p.groups_enabled = on,
+        "show_filter_button" => p.show_filter_button = on,
+        "show_fps" => p.show_fps = on,
+        "script_actions" => p.script_actions = on,
+        "ssh_use_system" => p.ssh_use_system = on,
+        "ssh_configured" => p.ssh_configured = on,
+        "waterfall" => p.waterfall = on,
+        "show_hidden" => p.show_hidden = on,
+        "settings_in_tab" => p.settings_in_tab = on,
+        "thumbs" => p.thumbs = on,
+        "thumbs_covers" => p.thumbs_covers = on,
+        "thumbs_video" => p.thumbs_video = on,
+        "palette_opacity" => {
+            if let Ok(n) = v.parse::<u8>() {
+                p.palette_opacity = n.clamp(20, 100);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn main() {
@@ -27072,6 +27685,220 @@ mod tests {
         assert_eq!(w.push(-(ZOOM_STEP_PX * 0.5)), -1);
         w.reset();
         assert_eq!(w.push(ZOOM_STEP_PX * 0.9), 0);
+    }
+
+    // ----- media thumbnails -----
+
+    fn thumb_key_for(path: &Path, size: u64, px: u32) -> ThumbKey {
+        ThumbKey { path: path.to_path_buf(), mtime: None, size, px }
+    }
+
+    fn solid_png(path: &Path, w: u32, h: u32) {
+        image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    #[test]
+    fn thumb_buckets_follow_the_icon_sizes() {
+        // The three Icons sizes map to the three generated resolutions.
+        assert_eq!(thumb_bucket(40.0), 64);
+        assert_eq!(thumb_bucket(52.0), 128);
+        assert_eq!(thumb_bucket(76.0), 192);
+        // Adjacent sizes share a bucket, so zooming within a step reuses work.
+        assert_eq!(thumb_bucket(48.0), 64);
+        assert_eq!(thumb_bucket(49.0), 128);
+        assert_eq!(thumb_bucket(64.0), 128);
+        assert_eq!(thumb_bucket(65.0), 192);
+    }
+
+    #[test]
+    fn cover_priority_is_fixed_and_root_only() {
+        let d = scratch("thumb-covers");
+        // Nothing at all.
+        assert_eq!(find_folder_cover(&d), None);
+
+        // Generic cover beats a poster, folder.* beats both.
+        fs::write(d.join("poster.jpg"), b"x").unwrap();
+        assert_eq!(find_folder_cover(&d).unwrap().file_name().unwrap(), "poster.jpg");
+        fs::write(d.join("cover.png"), b"x").unwrap();
+        assert_eq!(find_folder_cover(&d).unwrap().file_name().unwrap(), "cover.png");
+        fs::write(d.join("folder.png"), b"x").unwrap();
+        assert_eq!(find_folder_cover(&d).unwrap().file_name().unwrap(), "folder.png");
+        fs::write(d.join("folder.jpg"), b"x").unwrap();
+        assert_eq!(find_folder_cover(&d).unwrap().file_name().unwrap(), "folder.jpg");
+
+        // Case-insensitive on case-insensitive volumes: COVER.JPG is found.
+        let d2 = scratch("thumb-covers-case");
+        fs::write(d2.join("COVER.JPG"), b"x").unwrap();
+        assert_eq!(find_folder_cover(&d2).unwrap().file_name().unwrap(), "COVER.JPG");
+
+        // Sub-folders are never searched.
+        let d3 = scratch("thumb-covers-nested");
+        fs::create_dir(d3.join("sub")).unwrap();
+        fs::write(d3.join("sub").join("folder.jpg"), b"x").unwrap();
+        assert_eq!(find_folder_cover(&d3), None);
+
+        // A directory named like a cover doesn't count as a cover.
+        let d4 = scratch("thumb-covers-dir");
+        fs::create_dir(d4.join("cover.jpg")).unwrap();
+        assert_eq!(find_folder_cover(&d4), None);
+
+        for d in [d, d2, d3, d4] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn custom_icon_detection_reads_both_finder_markers() {
+        let plain = scratch("thumb-custom-none");
+        assert!(!has_custom_icon(&plain));
+        let _ = fs::remove_dir_all(&plain);
+
+        // An `Icon\r` file is what Finder writes with a custom icon.
+        let marker = scratch("thumb-custom-iconfile");
+        fs::write(marker.join("Icon\r"), b"not a real icon").unwrap();
+        assert!(has_custom_icon(&marker));
+        let _ = fs::remove_dir_all(&marker);
+
+        // …and the kHasCustomIcon bit in FinderInfo, when there is no Icon file.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bit = scratch("thumb-custom-finderinfo");
+            let mut info = [0u8; 32];
+            info[8] = 0x04;
+            let c = std::ffi::CString::new(bit.as_os_str().as_bytes()).unwrap();
+            let set = unsafe {
+                libc::setxattr(
+                    c.as_ptr(),
+                    b"com.apple.FinderInfo\0".as_ptr().cast(),
+                    info.as_ptr().cast(),
+                    info.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(set, 0, "setxattr failed");
+            assert!(has_custom_icon(&bit));
+            let _ = fs::remove_dir_all(&bit);
+        }
+    }
+
+    #[test]
+    fn cover_decode_keeps_the_aspect_ratio() {
+        let d = scratch("thumb-cover-decode");
+        // A 2:1 poster must not be squashed into a square.
+        let p = d.join("folder.png");
+        let img = image::RgbaImage::from_pixel(300, 150, image::Rgba([200, 10, 10, 255]));
+        img.save(&p).unwrap();
+        let thumb = decode_cover(&p, 128).expect("cover decodes");
+        let s = thumb.size(0);
+        assert_eq!((s.width.0, s.height.0), (128, 64));
+
+        // Corrupt and unsupported files yield nothing (→ generic icon).
+        fs::write(d.join("cover.jpg"), b"not an image").unwrap();
+        assert!(decode_cover(&d.join("cover.jpg"), 128).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn thumb_cache_respects_its_budget_and_caches_failures() {
+        let mut cache = ThumbCache::new(64 * 64 * 4 * 2); // room for two 64px images
+        let a = thumb_key_for(Path::new("/a.jpg"), 1, 64);
+        let b = thumb_key_for(Path::new("/b.jpg"), 1, 64);
+        let c = thumb_key_for(Path::new("/c.jpg"), 1, 64);
+        let img = || {
+            let frame = image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]));
+            render_image_from_rgba(frame)
+        };
+        cache.insert(a.clone(), img());
+        cache.insert(b.clone(), img());
+        assert_eq!(cache.bytes, 64 * 64 * 4 * 2);
+        // Touch `a` so `b` becomes the least recently used, then overflow.
+        assert!(cache.get(&a).is_some());
+        cache.insert(c.clone(), img());
+        assert!(cache.bytes <= cache.budget, "budget overflowed: {}", cache.bytes);
+        assert!(cache.get(&a).is_some(), "recently used entry was evicted");
+        assert!(cache.get(&b).is_none(), "least recently used entry survived");
+
+        // Failures are remembered as failures (no repeated QuickLook work).
+        let bad = thumb_key_for(Path::new("/broken.heic"), 9, 64);
+        cache.insert(bad.clone(), None);
+        assert_eq!(cache.get(&bad), Some(None));
+
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn thumb_keys_change_with_the_file_version() {
+        let a = thumb_key_for(Path::new("/p.jpg"), 100, 128);
+        let same = thumb_key_for(Path::new("/p.jpg"), 100, 128);
+        let resized = thumb_key_for(Path::new("/p.jpg"), 101, 128);
+        let other_zoom = thumb_key_for(Path::new("/p.jpg"), 100, 192);
+        assert_eq!(a, same);
+        assert_ne!(a, resized);
+        assert_ne!(a, other_zoom);
+    }
+
+    #[test]
+    fn thumbnails_are_opt_in_and_switches_gate_their_sources() {
+        let d = default_thumbs_off();
+        assert!(d.thumbs_covers && d.thumbs_video);
+        // Nothing is generated for a type the user turned off, and nothing at
+        // all while the master switch is off (the render path checks it first).
+        let dir = scratch("thumb-gates");
+        let folder = dir.join("album");
+        fs::create_dir(&folder).unwrap();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]))
+            .save(folder.join("folder.png"))
+            .unwrap();
+        let key = |px: u32| ThumbKey {
+            path: folder.clone(),
+            mtime: None,
+            size: 0,
+            px,
+        };
+        let job = |covers: bool, video: bool| ThumbJob { key: key(64), is_dir: true, covers, video };
+        assert!(matches!(generate_thumb(job(true, true)), ThumbMsg::Ready(_, Some(_))));
+        assert!(matches!(generate_thumb(job(false, true)), ThumbMsg::Ready(_, None)));
+
+        // A video is only touched when the video switch is on.
+        let movie = dir.join("clip.mp4");
+        fs::write(&movie, b"not really a movie").unwrap();
+        let vkey = ThumbKey { path: movie, mtime: None, size: 0, px: 64 };
+        let vjob = |video: bool| ThumbJob { key: vkey.clone(), is_dir: false, covers: true, video };
+        assert!(matches!(generate_thumb(vjob(false)), ThumbMsg::Ready(_, None)));
+        if let ThumbMsg::Ready(_, img) = generate_thumb(vjob(true)) {
+            // Whatever QuickLook makes of a fake .mp4, it must not be generated
+            // by the "video off" branch above.
+            let _ = img;
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn default_thumbs_off() -> Prefs {
+        Prefs::default()
+    }
+
+    #[test]
+    fn thumbnail_settings_round_trip_through_prefs() {
+        let mut p = Prefs::default();
+        assert!(!p.thumbs, "thumbnails must be off by default");
+        assert!(p.thumbs_covers && p.thumbs_video);
+        apply_pref_line(&mut p, "thumbs", "true");
+        apply_pref_line(&mut p, "thumbs_covers", "false");
+        apply_pref_line(&mut p, "thumbs_video", "true");
+        assert!(p.thumbs && !p.thumbs_covers && p.thumbs_video);
+
+        // A prefs file written before thumbnails existed leaves the defaults.
+        let mut legacy = Prefs::default();
+        for line in ["terminal=false", "preview=true", "show_hidden=false"] {
+            let (k, v) = line.split_once('=').unwrap();
+            apply_pref_line(&mut legacy, k, v);
+        }
+        assert!(!legacy.thumbs && legacy.thumbs_covers && legacy.thumbs_video);
     }
 
     #[test]
