@@ -19984,22 +19984,15 @@ fn pretty_cloud_name(raw: &str) -> String {
 /// excluding the boot volume. Returns `(label, path)`.
 fn mounted_volumes() -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
-    // Mount points flagged `nobrowse` (installer DMGs, simulator runtimes, …)
-    // are hidden from Finder's sidebar; hide them here too.
-    let hidden = nobrowse_mounts();
+    let (mounts, hidden) = mount_table();
     if let Ok(rd) = fs::read_dir("/Volumes") {
         for e in rd.flatten() {
             let p = e.path();
             if !p.is_dir() {
                 continue;
             }
-            // Skip the boot volume (a /Volumes entry that resolves to "/").
-            if fs::canonicalize(&p).map(|t| t == Path::new("/")).unwrap_or(false) {
-                continue;
-            }
-            // Skip nobrowse mounts (and their resolved targets).
             let resolved = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if hidden.contains(&p) || hidden.contains(&resolved) {
+            if !volume_visible(&p, &resolved, &mounts, &hidden) {
                 continue;
             }
             let name = e.file_name().to_string_lossy().into_owned();
@@ -20010,28 +20003,57 @@ fn mounted_volumes() -> Vec<(String, PathBuf)> {
     out
 }
 
-/// The set of currently-mounted paths flagged `nobrowse` (per `mount`), which
-/// macOS hides from Finder — mounted installer disk images, OS simulator
-/// runtimes, cryptex mounts, and the like.
-fn nobrowse_mounts() -> HashSet<PathBuf> {
-    let mut set = HashSet::new();
-    if let Ok(out) = Command::new("/sbin/mount").output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                // Format: "<dev> on <mount point> (<fstype>, <flags…>)".
-                let Some(on) = line.find(" on ") else { continue };
-                let rest = &line[on + 4..];
-                let Some(paren) = rest.rfind(" (") else { continue };
-                let mount_point = &rest[..paren];
-                let flags = &rest[paren + 2..];
-                if flags.contains("nobrowse") {
-                    set.insert(PathBuf::from(mount_point));
-                }
-            }
-        }
+/// Should a `/Volumes` entry be listed in the sidebar? Only real mount points
+/// qualify: plain directories there are macOS plumbing, not volumes — Time
+/// Machine's `.timemachine` and `com.apple.TimeMachine.localsnapshots` holding
+/// dirs, and the boot volume's `Macintosh HD` symlink (which resolves to `/`).
+/// This is deliberately mount-based rather than name-based, so new system
+/// directories are excluded without a list to maintain. `nobrowse` mounts
+/// (installer DMGs, simulator runtimes, …) stay hidden as Finder hides them.
+fn volume_visible(
+    path: &Path,
+    resolved: &Path,
+    mounts: &HashSet<PathBuf>,
+    hidden: &HashSet<PathBuf>,
+) -> bool {
+    // Skip the boot volume (a /Volumes entry that resolves to "/").
+    if resolved == Path::new("/") {
+        return false;
     }
-    set
+    if !(mounts.contains(path) || mounts.contains(resolved)) {
+        return false;
+    }
+    !(hidden.contains(path) || hidden.contains(resolved))
+}
+
+/// The current mount table, as `(mount points, nobrowse mount points)`.
+fn mount_table() -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    match Command::new("/sbin/mount").output() {
+        Ok(out) if out.status.success() => {
+            parse_mount_table(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => (HashSet::new(), HashSet::new()),
+    }
+}
+
+/// Parse `mount` output into `(all mount points, nobrowse mount points)`.
+/// Lines look like `<dev> on <mount point> (<fstype>, <flags…>)`; paths with
+/// spaces are printed unescaped, hence the trailing `" ("` delimiter.
+fn parse_mount_table(text: &str) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let mut mounts = HashSet::new();
+    let mut hidden = HashSet::new();
+    for line in text.lines() {
+        let Some(on) = line.find(" on ") else { continue };
+        let rest = &line[on + 4..];
+        let Some(paren) = rest.rfind(" (") else { continue };
+        let mount_point = PathBuf::from(&rest[..paren]);
+        let flags = &rest[paren + 2..];
+        if flags.contains("nobrowse") {
+            hidden.insert(mount_point.clone());
+        }
+        mounts.insert(mount_point);
+    }
+    (mounts, hidden)
 }
 
 /// Paths whose real macOS icon should be cached for the sidebar (cloud
@@ -26706,5 +26728,67 @@ mod tests {
             t.push(r, 4, i);
         }
         assert_eq!(t.into_sorted(), vec![(9, 1), (9, 3), (7, 4)]);
+    }
+
+    // ----- sidebar volumes -----
+
+    const MOUNT_SAMPLE: &str = r#"/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+/dev/disk5s1 on /Volumes/MyBook (apfs, local, nodev, nosuid, journaled, noowners)
+/dev/disk7s1 on /Volumes/Shuffle (apfs, local, nodev, nosuid, read-only, journaled, noowners)
+//me@nas on /Volumes/NAS Share (smbfs, nodev, nosuid, mounted by me)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)"#;
+
+    #[test]
+    fn parse_mount_table_splits_points_and_nobrowse() {
+        let (mounts, hidden) = parse_mount_table(MOUNT_SAMPLE);
+        assert!(mounts.contains(Path::new("/Volumes/MyBook")));
+        assert!(mounts.contains(Path::new("/Volumes/NAS Share"))); // spaces kept
+        assert!(!hidden.contains(Path::new("/Volumes/MyBook")));
+        assert!(hidden.contains(Path::new("/System/Volumes/Data")));
+        assert!(hidden.contains(Path::new("/System/Volumes/Data/home")));
+    }
+
+    /// Build the sidebar decision inputs from the sample mount table.
+    fn visibility(path: &str) -> bool {
+        let (mounts, hidden) = parse_mount_table(MOUNT_SAMPLE);
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        volume_visible(Path::new(path), &resolved, &mounts, &hidden)
+    }
+
+    #[test]
+    fn mount_point_directories_are_hidden() {
+        // Real mount points (external drive, DMG, network share) stay visible.
+        assert!(visibility("/Volumes/MyBook"));
+        assert!(visibility("/Volumes/Shuffle"));
+        assert!(visibility("/Volumes/NAS Share"));
+        // Time Machine's holding dirs are plain directories, not mounts.
+        assert!(!visibility("/Volumes/.timemachine"));
+        assert!(!visibility("/Volumes/com.apple.TimeMachine.localsnapshots"));
+    }
+
+    #[test]
+    fn volume_visible_rejects_boot_nobrowse_and_plain_dirs() {
+        let (mounts, hidden) = parse_mount_table(MOUNT_SAMPLE);
+        // Boot volume: the /Volumes alias resolves to "/".
+        assert!(!volume_visible(
+            Path::new("/Volumes/Macintosh HD"),
+            Path::new("/"),
+            &mounts,
+            &hidden
+        ));
+        // nobrowse mounts stay hidden, like in Finder.
+        assert!(!volume_visible(
+            Path::new("/System/Volumes/Data"),
+            Path::new("/System/Volumes/Data"),
+            &mounts,
+            &hidden
+        ));
+        // Unmounted directory under /Volumes is never listed.
+        assert!(!volume_visible(
+            Path::new("/Volumes/NotMounted"),
+            Path::new("/Volumes/NotMounted"),
+            &mounts,
+            &hidden
+        ));
     }
 }
