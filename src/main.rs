@@ -15042,7 +15042,7 @@ impl Shuffle {
                     cx,
                     &mut key,
                     label.to_string(),
-                    fav_key(slug),
+                    NavIcon::Favorite(slug),
                     path,
                     current,
                     collapsed,
@@ -15183,7 +15183,7 @@ impl Shuffle {
                         cx,
                         &mut key,
                         path_label(p),
-                        FOLDER_KEY.to_string(),
+                        NavIcon::Folder,
                         p.clone(),
                         current,
                         collapsed,
@@ -15196,8 +15196,7 @@ impl Shuffle {
         let (cloud, volumes) = sidebar_locations();
         if !cloud.is_empty() && self.begin_section(&mut items, "CLOUD", collapsed, cx) {
             for (label, path) in cloud {
-                let icon_key = path.to_string_lossy().into_owned();
-                push_nav(&mut items, cx, &mut key, label, icon_key, path, current, collapsed);
+                push_nav(&mut items, cx, &mut key, label, NavIcon::Cloud, path, current, collapsed);
             }
         }
 
@@ -15207,8 +15206,8 @@ impl Shuffle {
             // saved SFTP servers, and Connect to Server. The boot disk and home
             // live in Favorites, so they aren't duplicated here.
             for (label, path) in volumes {
-                let icon_key = path.to_string_lossy().into_owned();
-                push_nav(&mut items, cx, &mut key, label, icon_key, path, current, collapsed);
+                let kind = volume_kind(&path);
+                push_nav(&mut items, cx, &mut key, label, NavIcon::Volume(kind), path, current, collapsed);
             }
             // Saved SFTP servers — click to connect and browse remotely.
             for server in sftp_servers() {
@@ -15224,14 +15223,15 @@ impl Shuffle {
                     .cursor_pointer()
                     .text_color(rgb(theme().text_muted))
                     .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)));
+                let icon = nav_icon_el(NavIcon::Remote, &theme(), false);
                 let row = if collapsed {
-                    row.mx_1().py_1().justify_center().child("🖧")
+                    row.mx_1().py_1().justify_center().child(icon)
                 } else {
                     row.mx_2()
                         .px_2()
                         .py_1()
                         .gap_2()
-                        .child(div().w(px(16.0)).flex().justify_center().child("🖧"))
+                        .child(div().w(px(16.0)).flex().justify_center().child(icon))
                         .child(div().min_w_0().truncate().child(label))
                 };
                 let s2 = server.clone();
@@ -15263,14 +15263,15 @@ impl Shuffle {
                 .cursor_pointer()
                 .text_color(rgb(theme().text_muted))
                 .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)));
+            let icon = nav_icon_el(NavIcon::Connect, &theme(), false);
             let base = if collapsed {
-                base.mx_1().py_1().justify_center().child("🌐")
+                base.mx_1().py_1().justify_center().child(icon)
             } else {
                 base.mx_2()
                     .px_2()
                     .py_1()
                     .gap_2()
-                    .child(div().w(px(16.0)).flex().justify_center().child("🌐"))
+                    .child(div().w(px(16.0)).flex().justify_center().child(icon))
                     .child("Connect to Server…")
             };
             items.push(
@@ -17306,7 +17307,7 @@ fn push_nav(
     cx: &Context<Shuffle>,
     key: &mut usize,
     label: String,
-    icon_key: String,
+    icon: NavIcon,
     target: PathBuf,
     current: &Path,
     collapsed: bool,
@@ -17325,7 +17326,7 @@ fn push_nav(
     let item = nav_item(
         label,
         tooltip,
-        sidebar_icon(&icon_key, 16.0),
+        nav_icon_el(icon, &theme(), active),
         *key,
         active,
         collapsed,
@@ -17365,7 +17366,11 @@ fn push_bookmark_nav(
     let item = nav_item(
         label,
         tooltip,
-        icon_element(&target, is_dir),
+        nav_icon_el(
+            if is_dir { NavIcon::Folder } else { NavIcon::Document },
+            &theme(),
+            active,
+        ),
         *key,
         active,
         collapsed,
@@ -17425,7 +17430,11 @@ fn push_group_member(
     let item = nav_item(
         label,
         tooltip,
-        icon_element(&target, is_dir),
+        nav_icon_el(
+            if is_dir { NavIcon::Folder } else { NavIcon::Document },
+            &theme(),
+            active,
+        ),
         *key,
         active,
         collapsed,
@@ -17713,9 +17722,8 @@ fn symbol_tiff(name: &str, side: usize) -> Option<Vec<u8>> {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     let ns_name = NSString::from_str(name);
-    let image = unsafe {
-        objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns_name, None)
-    }?;
+    let image =
+        objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns_name, None)?;
 
     let rep = unsafe {
         objc2_app_kit::NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
@@ -17738,14 +17746,12 @@ fn symbol_tiff(name: &str, side: usize) -> Option<Vec<u8>> {
     let s = side as f64;
     let dst = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(s, s));
     let zero = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
-    unsafe {
-        image.drawInRect_fromRect_operation_fraction(
-            dst,
-            zero,
-            objc2_app_kit::NSCompositingOperation::SourceOver,
-            1.0,
-        )
-    };
+    image.drawInRect_fromRect_operation_fraction(
+        dst,
+        zero,
+        objc2_app_kit::NSCompositingOperation::SourceOver,
+        1.0,
+    );
     objc2_app_kit::NSGraphicsContext::restoreGraphicsState_class();
 
     let data: objc2::rc::Retained<objc2_foundation::NSData> = rep.TIFFRepresentation()?;
@@ -20451,25 +20457,22 @@ fn fav_key(slug: &str) -> String {
     format!("fav:{slug}")
 }
 
-/// Build the special sidebar icons (Applications, Documents, the Mac, home, …)
-/// synchronously. There are only a handful and each is a few ms, so this is fine
-/// at startup and on icon-pack changes. A pack override (`<slug>.png`) wins;
-/// otherwise we use the real macOS special-folder icon for that path.
+/// Pre-load icon-pack overrides for the sidebar favorites. The defaults are now
+/// SF Symbols, so no macOS special-folder icon has to be rendered for them; a
+/// pack's `<slug>.png` still wins when one exists.
 fn ensure_sidebar_icons() {
-    let mut slugs: Vec<&str> = SIDEBAR_FAVORITES.iter().map(|(_, s)| *s).collect();
-    slugs.push("home");
-    slugs.push("computer");
-    for slug in slugs {
+    for (_, slug) in SIDEBAR_FAVORITES {
         let key = fav_key(slug);
         if ICON_CACHE.with(|c| c.borrow().contains_key(&key)) {
             continue;
         }
-        let icon = pack_icon_path(&key)
-            .and_then(|p| decode_image_file(&p))
-            .or_else(|| build_macos_icon(&fav_path(slug)));
-        ICON_CACHE.with(|c| {
-            c.borrow_mut().insert(key, icon);
-        });
+        // Only cache a hit: caching "no pack icon" would hide a pack installed
+        // later in the same session.
+        if let Some(icon) = pack_icon_path(&key).and_then(|p| decode_image_file(&p)) {
+            ICON_CACHE.with(|c| {
+                c.borrow_mut().insert(key, Some(icon));
+            });
+        }
     }
 }
 
@@ -21814,15 +21817,84 @@ fn tip(text: impl Into<String>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyVi
 
 /// A sidebar icon element by cache key, falling back to the generic folder icon
 /// so a row is never blank.
-fn sidebar_icon(key: &str, size: f32) -> AnyElement {
-    let handle = lookup_cached(key).or_else(|| lookup_cached(FOLDER_KEY));
-    if let Some(handle) = handle {
-        return img(ImageSource::Render(handle))
-            .w(px(size))
-            .h(px(size))
-            .into_any_element();
+/// What a sidebar row stands for. Explicit rather than a string key, so each
+/// kind maps to exactly one SF Symbol and the mapping can be tested.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NavIcon {
+    /// A special folder, by slug (applications, documents, music, …).
+    Favorite(&'static str),
+    Folder,
+    Document,
+    Cloud,
+    /// A mounted volume, by kind: "internal", "external" or "network".
+    Volume(&'static str),
+    Remote,
+    Connect,
+}
+
+/// Which kind of volume a path is, for icon purposes only — the detection of
+/// what is a volume lives in [`mounted_volumes`] and is not touched here.
+fn volume_kind(path: &Path) -> &'static str {
+    if is_network_path(path) {
+        "network"
+    } else if path.starts_with("/Volumes") {
+        "external"
+    } else {
+        "internal"
     }
-    div().child("📁").into_any_element()
+}
+
+/// The SF Symbol for a sidebar row. Local disk, external disk and network share
+/// deliberately get three different shapes.
+fn nav_symbol(icon: NavIcon) -> &'static str {
+    match icon {
+        NavIcon::Favorite(slug) => match slug {
+            "applications" => "square.grid.2x2",
+            "desktop" => "display",
+            "documents" => "doc.text",
+            "downloads" => "arrow.down.circle",
+            "pictures" => "photo",
+            "music" => "music.note",
+            "movies" => "film",
+            _ => "folder",
+        },
+        NavIcon::Folder => "folder",
+        NavIcon::Document => "doc.text",
+        NavIcon::Cloud => "cloud",
+        NavIcon::Volume("network") => "network",
+        NavIcon::Volume("external") => "externaldrive",
+        NavIcon::Volume(_) => "internaldrive",
+        NavIcon::Remote => "server.rack",
+        NavIcon::Connect => "globe",
+    }
+}
+
+/// Icon colour for a sidebar row: the theme accent, like Finder, falling back to
+/// the text tone (then the muted one) when an accent is too pale to read on the
+/// row's background.
+fn sidebar_icon_color(t: &Theme, active: bool) -> u32 {
+    let bg = if active { t.surface } else { t.sidebar };
+    if contrast(t.accent, bg) >= 3.0 {
+        t.accent
+    } else if contrast(t.text, bg) >= 3.0 {
+        t.text
+    } else {
+        t.text_muted
+    }
+}
+
+/// A sidebar row's icon, tinted for the theme and the row's state. An icon pack
+/// can still override a favorite (`<slug>.png`); it keeps its own artwork.
+fn nav_icon_el(icon: NavIcon, t: &Theme, active: bool) -> AnyElement {
+    if let NavIcon::Favorite(slug) = icon {
+        if let Some(custom) = lookup_cached(&fav_key(slug)) {
+            return img(ImageSource::Render(custom))
+                .w(px(16.0))
+                .h(px(16.0))
+                .into_any_element();
+        }
+    }
+    symbol_el(nav_symbol(icon), 16.0, sidebar_icon_color(t, active))
 }
 
 /// Ask NSWorkspace for `path`'s icon, decode it, and convert to a GPUI image.
@@ -29175,6 +29247,78 @@ mod tests {
                 "{name}: a disabled glyph must be dimmer than an idle one"
             );
             assert!(contrast(disabled, t.bg) > 1.2, "{name}: disabled glyph vanished");
+        }
+    }
+
+    #[test]
+    fn every_sidebar_symbol_exists_on_this_system() {
+        let icons = [
+            NavIcon::Favorite("applications"),
+            NavIcon::Favorite("desktop"),
+            NavIcon::Favorite("documents"),
+            NavIcon::Favorite("downloads"),
+            NavIcon::Favorite("pictures"),
+            NavIcon::Favorite("music"),
+            NavIcon::Favorite("movies"),
+            NavIcon::Folder,
+            NavIcon::Document,
+            NavIcon::Cloud,
+            NavIcon::Volume("internal"),
+            NavIcon::Volume("external"),
+            NavIcon::Volume("network"),
+            NavIcon::Remote,
+            NavIcon::Connect,
+        ];
+        #[cfg(target_os = "macos")]
+        for icon in icons {
+            let name = nav_symbol(icon);
+            assert!(
+                symbol_image(name, 16.0, 0xffffff).is_some(),
+                "SF Symbol {name} does not exist on this macOS"
+            );
+        }
+        let _ = icons;
+    }
+
+    #[test]
+    fn sidebar_symbols_differ_by_kind() {
+        // A local disk, an external disk and a network share must never share a
+        // shape, and each favorite has its own.
+        let (local, external, network) = (
+            nav_symbol(NavIcon::Volume("internal")),
+            nav_symbol(NavIcon::Volume("external")),
+            nav_symbol(NavIcon::Volume("network")),
+        );
+        assert_ne!(local, external);
+        assert_ne!(external, network);
+        assert_ne!(local, network);
+        let mut seen = std::collections::HashSet::new();
+        for slug in ["applications", "desktop", "documents", "downloads", "pictures", "music", "movies"] {
+            assert!(seen.insert(nav_symbol(NavIcon::Favorite(slug))), "duplicate symbol for {slug}");
+        }
+    }
+
+    #[test]
+    fn volume_kind_tells_local_external_and_network_apart() {
+        assert_eq!(volume_kind(Path::new("/")), "internal");
+        assert_eq!(volume_kind(Path::new("/Volumes/MyBook")), "external");
+        assert_eq!(volume_kind(Path::new("/Network/Servers")), "network");
+    }
+
+    #[test]
+    fn sidebar_icons_stay_legible_on_every_theme() {
+        // Accent first (Finder's blue), with a neutral fallback when a preset's
+        // accent is too pale for its sidebar — including on a selected row.
+        for (name, t) in PRESETS.iter() {
+            for active in [false, true] {
+                let bg = if active { t.surface } else { t.sidebar };
+                let color = sidebar_icon_color(t, active);
+                assert!(
+                    contrast(color, bg) >= 3.0,
+                    "{name} (active={active}): {:.2}:1",
+                    contrast(color, bg)
+                );
+            }
         }
     }
 
