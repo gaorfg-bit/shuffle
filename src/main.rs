@@ -3493,9 +3493,15 @@ const TAB_H: f32 = 30.0;
 const ROW_H: f32 = 24.0;
 /// Icons view zoom ladder, small → large: (cell width, icon size). Level 0 is
 /// List and level 4 is Gallery, so these are the levels 1..=3.
-const ICON_ZOOMS: [(f32, f32); 3] = [(84.0, 40.0), (108.0, 52.0), (148.0, 76.0)];
-/// Highest zoom level (see `zoom_level`): 0 List, 1..=3 Icons, 4 Gallery.
-const ZOOM_MAX: u8 = 4;
+const ICON_ZOOMS: [(f32, f32); 5] = [
+    (84.0, 40.0),   // S
+    (108.0, 52.0),  // M
+    (148.0, 76.0),  // L
+    (208.0, 180.0), // XL — a 2:3 poster is ~180 px tall
+    (288.0, 260.0), // XXL — ~260 px tall
+];
+/// Highest zoom level (see `zoom_level`): 0 List, 1..=5 Icons, 6 Gallery.
+const ZOOM_MAX: u8 = 6;
 /// Default Icons level, i.e. the size Shuffle has always used (cell 108).
 const ZOOM_ICONS_DEFAULT: u8 = 2;
 /// Wheel travel (in pixels) needed to cross one zoom level. Trackpad gestures
@@ -3503,7 +3509,7 @@ const ZOOM_ICONS_DEFAULT: u8 = 2;
 /// threshold plus "one level per event" keeps both from skipping levels.
 const ZOOM_STEP_PX: f32 = 24.0;
 
-/// Zoom level for a tab: 0 = List, 1..=3 = Icons small/medium/large, 4 =
+/// Zoom level for a tab: 0 = List, 1..=5 = Icons (S, M, L, XL, XXL), 6 =
 /// Gallery. Columns sits outside the ladder (its layout has no icon size to
 /// scale), so it maps to the first Icons step.
 fn zoom_level(view: ViewMode, zoom: u8) -> u8 {
@@ -19649,7 +19655,7 @@ fn icon_cell(
                 .w(px(cell_w - 16.0))
                 .truncate()
                 .text_center()
-                .text_size(px((icon_px * 0.21).clamp(10.5, 14.0)))
+                .text_size(px((icon_px * 0.21).clamp(10.5, 15.0)))
                 .text_color(rgb(if is_dir { t.accent } else { t.text }))
                 .child(name),
         )
@@ -21546,13 +21552,18 @@ const THUMB_QUEUE_MAX: usize = 512;
 /// sizes) mean the zoom levels reuse each other's work instead of re-asking
 /// QuickLook for a few pixels more.
 fn thumb_bucket(icon_px: f32) -> u32 {
-    // Icons S (40 px), M (52 px) and L (76 px) → 64 / 128 / 192.
+    // Display size × the 2x screens macOS ships, rounded up to a bucket:
+    // S 40→64, M 52→128, L 76→192, XL 180→384, XXL 260→512.
     if icon_px <= 48.0 {
         64
     } else if icon_px <= 64.0 {
         128
-    } else {
+    } else if icon_px <= 128.0 {
         192
+    } else if icon_px <= 200.0 {
+        384
+    } else {
+        512
     }
 }
 
@@ -27718,12 +27729,15 @@ mod tests {
         assert_eq!(zoom_level(ViewMode::Icons, 1), 1);
         assert_eq!(zoom_level(ViewMode::Icons, 2), 2);
         assert_eq!(zoom_level(ViewMode::Icons, 3), 3);
+        assert_eq!(zoom_level(ViewMode::Icons, 4), 4);
+        assert_eq!(zoom_level(ViewMode::Icons, 5), 5);
         assert_eq!(zoom_level(ViewMode::Gallery, 2), ZOOM_MAX);
         // Columns is outside the ladder: it unwinds to the first Icons step.
         assert_eq!(zoom_level(ViewMode::Columns, 2), 1);
 
         assert_eq!(view_for_zoom(0), (ViewMode::List, 0));
         assert_eq!(view_for_zoom(2), (ViewMode::Icons, 2));
+        assert_eq!(view_for_zoom(5), (ViewMode::Icons, 5));
         assert_eq!(view_for_zoom(ZOOM_MAX), (ViewMode::Gallery, ZOOM_MAX));
     }
 
@@ -27738,7 +27752,7 @@ mod tests {
         let (cell, icon) = icon_zoom_metrics(0);
         assert_eq!((cell, icon), ICON_ZOOMS[0]);
         let (cell, icon) = icon_zoom_metrics(99);
-        assert_eq!((cell, icon), ICON_ZOOMS[2]);
+        assert_eq!((cell, icon), ICON_ZOOMS[4]);
         // The default keeps the historical grid (cell 108, icon 52).
         assert_eq!(icon_zoom_metrics(ZOOM_ICONS_DEFAULT), (108.0, 52.0));
     }
@@ -27793,11 +27807,15 @@ mod tests {
         assert_eq!(thumb_bucket(40.0), 64);
         assert_eq!(thumb_bucket(52.0), 128);
         assert_eq!(thumb_bucket(76.0), 192);
+        assert_eq!(thumb_bucket(180.0), 384);
+        assert_eq!(thumb_bucket(260.0), 512);
         // Adjacent sizes share a bucket, so zooming within a step reuses work.
         assert_eq!(thumb_bucket(48.0), 64);
         assert_eq!(thumb_bucket(49.0), 128);
         assert_eq!(thumb_bucket(64.0), 128);
         assert_eq!(thumb_bucket(65.0), 192);
+        assert_eq!(thumb_bucket(200.0), 384);
+        assert_eq!(thumb_bucket(201.0), 512);
     }
 
     #[test]
