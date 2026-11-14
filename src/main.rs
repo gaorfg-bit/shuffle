@@ -24677,6 +24677,11 @@ fn home_dir() -> PathBuf {
 }
 
 fn config_dir() -> Option<PathBuf> {
+    // Test builds point this at their own folder so they can't rewrite the
+    // installed app's session, keymap and preferences.
+    if let Some(dir) = std::env::var_os("SHUFFLE_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Library/Application Support/Shuffle"))
 }
