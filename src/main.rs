@@ -5559,7 +5559,8 @@ impl Shuffle {
     /// happen on the main thread, which is why this case comes back from the
     /// worker; the decode/resize stays off it.
     fn build_custom_folder_icon(&mut self, key: ThumbKey, cx: &mut Context<Self>) {
-        if thumb_cached(&key).is_some() {
+        // Already built, or already known to fail: never retry an unchanged key.
+        if thumb_state(&key).is_some() {
             return;
         }
         let Some(tiff) = icon_tiff_px(&key.path, key.px as f32) else {
@@ -16432,8 +16433,11 @@ impl Shuffle {
                                         size: entry.size,
                                         px: thumb_px,
                                     };
-                                    let image = thumb_cached(&key);
-                                    if image.is_none() {
+                                    let state = thumb_state(&key);
+                                    // `None` = never asked. A known failure
+                                    // (`Some(None)`) keeps the type icon and is
+                                    // not requested again.
+                                    if state.is_none() {
                                         wanted.push(ThumbJob {
                                             key,
                                             is_dir,
@@ -16441,7 +16445,7 @@ impl Shuffle {
                                             video: prefs.thumbs_video,
                                         });
                                     }
-                                    image
+                                    state.flatten()
                                 } else {
                                     None
                                 };
@@ -21540,6 +21544,9 @@ fn build_macos_icon(path: &Path) -> Option<Arc<RenderImage>> {
 
 /// Memory budget for decoded thumbnails (RGBA, so 4 bytes per pixel).
 const THUMB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling on cached entries. Failures weigh nothing, so the byte budget
+/// alone would let a folder full of unreadable files grow the map forever.
+const THUMB_CACHE_MAX_ENTRIES: usize = 8192;
 /// Background threads turning files into thumbnails. Kept small: QuickLook can
 /// take a while on a network volume and the point is to stay off the UI thread,
 /// not to saturate the disk.
@@ -21610,11 +21617,16 @@ struct ThumbCache {
     tick: u64,
     bytes: usize,
     budget: usize,
+    count_cap: usize,
 }
 
 impl ThumbCache {
     fn new(budget: usize) -> Self {
-        ThumbCache { map: HashMap::new(), tick: 0, bytes: 0, budget }
+        ThumbCache::with_caps(budget, THUMB_CACHE_MAX_ENTRIES)
+    }
+
+    fn with_caps(budget: usize, count_cap: usize) -> Self {
+        ThumbCache { map: HashMap::new(), tick: 0, bytes: 0, budget, count_cap }
     }
 
     /// Cached value for `key`; `None` means "not cached" (a cached failure is
@@ -21642,8 +21654,9 @@ impl ThumbCache {
         self.tick += 1;
         self.bytes += bytes;
         self.map.insert(key, ThumbEntry { image, tick: self.tick, bytes });
-        // Evict least-recently-used entries until the budget is respected.
-        while self.bytes > self.budget && !self.map.is_empty() {
+        // Evict least-recently-used entries until both caps are respected.
+        // Failures cost no bytes, so the entry count is capped too.
+        while (self.bytes > self.budget || self.map.len() > self.count_cap) && !self.map.is_empty() {
             let Some(oldest) = self
                 .map
                 .iter()
@@ -21668,10 +21681,12 @@ thread_local! {
     static THUMB_CACHE: RefCell<ThumbCache> = RefCell::new(ThumbCache::new(THUMB_BUDGET_BYTES));
 }
 
-/// Read a thumbnail for `key` from the cache. Never generates: safe (and cheap)
-/// to call from `render` for every visible cell.
-fn thumb_cached(key: &ThumbKey) -> Option<Arc<RenderImage>> {
-    THUMB_CACHE.with(|c| c.borrow_mut().get(key)).flatten()
+/// Read a thumbnail's state without ever generating: `None` = never asked,
+/// `Some(None)` = asked and known to fail, `Some(Some(_))` = ready. The three
+/// states matter: a known failure must not be requested again on every frame
+/// (it is only retried when the key changes or the cache is cleared).
+fn thumb_state(key: &ThumbKey) -> Option<Option<Arc<RenderImage>>> {
+    THUMB_CACHE.with(|c| c.borrow_mut().get(key))
 }
 
 fn thumb_cache_insert(key: ThumbKey, image: Option<Arc<RenderImage>>) {
@@ -21770,6 +21785,15 @@ fn generate_thumb(job: ThumbJob) -> ThumbMsg {
 /// wedged call can still hold its worker until it returns on its own.
 const THUMB_QL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Which queued job to abandon when the queue is full: the oldest one no pane
+/// is looking at anymore, else the oldest overall. Jobs are appended in
+/// reading order, so the front is what the user has already scrolled past.
+fn thumb_drop_index(jobs: &VecDeque<ThumbJob>, wanted: &[HashSet<ThumbKey>; 2]) -> usize {
+    jobs.iter()
+        .position(|j| !wanted[0].contains(&j.key) && !wanted[1].contains(&j.key))
+        .unwrap_or(0)
+}
+
 /// Replace what a pane considers worth generating, and enqueue the missing
 /// keys (visible rows first — `jobs` is built in reading order).
 fn queue_thumb_jobs(pane: usize, jobs: Vec<ThumbJob>) {
@@ -21783,9 +21807,12 @@ fn queue_thumb_jobs(pane: usize, jobs: Vec<ThumbJob>) {
         if q.queued.contains(&job.key) {
             continue;
         }
-        // Queue full: drop the oldest pending request (the user has moved on).
+        // Queue full: abandon the oldest request no pane is looking at anymore
+        // (falling back to the oldest overall) so the queue stays bounded and
+        // the row the user just scrolled to keeps its place.
         if q.jobs.len() >= THUMB_QUEUE_MAX {
-            if let Some(dropped) = q.jobs.pop_back() {
+            let ix = thumb_drop_index(&q.jobs, &q.wanted);
+            if let Some(dropped) = q.jobs.remove(ix) {
                 q.queued.remove(&dropped.key);
             }
         }
@@ -27935,6 +27962,71 @@ mod tests {
 
         cache.clear();
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn known_failures_are_cached_not_retried() {
+        // Three states: unknown (ask), failure (keep the type icon), ready.
+        let key = thumb_key_for(Path::new("/review/broken.heic"), 3, 64);
+        assert!(thumb_state(&key).is_none(), "unknown before any attempt");
+        // Even a fresh process must not find leftovers for this unique key.
+        thumb_cache_insert(key.clone(), None);
+        assert_eq!(
+            thumb_state(&key),
+            Some(None),
+            "a known failure must be distinguishable from 'never asked'"
+        );
+        // A changed file is a new key and may be tried again.
+        let newer = thumb_key_for(Path::new("/review/broken.heic"), 4, 64);
+        assert!(thumb_state(&newer).is_none(), "new version asks again");
+        // Clearing the cache forgets failures too.
+        thumb_cache_clear();
+        assert!(thumb_state(&key).is_none(), "cleared cache asks again");
+    }
+
+    #[test]
+    fn thumb_cache_caps_failed_entries_too() {
+        // Failures weigh no bytes, so the entry count has its own ceiling.
+        let mut cache = ThumbCache::with_caps(THUMB_BUDGET_BYTES, 3);
+        for i in 0..5 {
+            let key = thumb_key_for(Path::new(&format!("/review/cap-{i}.mkv")), 0, 64);
+            cache.insert(key, None);
+        }
+        assert_eq!(cache.map.len(), 3, "entry cap ignored");
+        assert_eq!(cache.bytes, 0);
+        // A real image still respects the byte budget.
+        let mut tight = ThumbCache::with_caps(64 * 64 * 4, 8192);
+        for i in 0..3 {
+            let key = thumb_key_for(Path::new(&format!("/review/img-{i}.png")), 0, 64);
+            let frame = image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]));
+            tight.insert(key, render_image_from_rgba(frame));
+        }
+        assert!(tight.bytes <= tight.budget);
+        assert_eq!(tight.map.len(), 1);
+    }
+
+    #[test]
+    fn full_queue_abandons_the_oldest_unwanted_job() {
+        let mk = |n: usize| ThumbJob {
+            key: thumb_key_for(Path::new(&format!("/review/q-{n}.jpg")), 0, 64),
+            is_dir: false,
+            covers: false,
+            video: false,
+        };
+        let jobs: VecDeque<ThumbJob> = (0..5).map(mk).collect();
+        let mut wanted: [HashSet<ThumbKey>; 2] = [HashSet::new(), HashSet::new()];
+        // Nothing visible: the oldest pending request goes first.
+        assert_eq!(thumb_drop_index(&jobs, &wanted), 0);
+        // The two oldest are on screen (stale middle entry): drop the stale one.
+        wanted[0].insert(jobs[0].key.clone());
+        wanted[0].insert(jobs[1].key.clone());
+        assert_eq!(thumb_drop_index(&jobs, &wanted), 2);
+        // Everything visible: still bounded — the oldest overall is dropped,
+        // never the row that was just scrolled to.
+        for j in &jobs {
+            wanted[1].insert(j.key.clone());
+        }
+        assert_eq!(thumb_drop_index(&jobs, &wanted), 0);
     }
 
     #[test]
