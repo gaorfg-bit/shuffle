@@ -4152,7 +4152,7 @@ impl MenuNode {
     /// Fixed row heights so the flyout's vertical offset is exact.
     fn height(&self) -> f32 {
         match self {
-            MenuNode::Sep => 9.0,
+            MenuNode::Sep => 13.0,
             _ => MENU_ROW_H,
         }
     }
@@ -4175,19 +4175,20 @@ struct MenuLayout {
 /// flyout used to share one window-snapped box: near the bottom, opening a
 /// tall flyout pushed the whole menu up, the pointer left the parent row,
 /// the flyout closed, the menu dropped back… and looped (issue #15).
-fn menu_layout(win: (f32, f32), at: (f32, f32), nodes: &[MenuNode], open_sub: Option<usize>) -> MenuLayout {
+fn menu_layout(win: (f32, f32), at: (f32, f32), nodes: &[MenuNode], open_sub: Option<usize>, scroll_y: f32) -> MenuLayout {
     const MARGIN: f32 = 8.0;
-    const PAD: f32 = 10.0; // py_1 + border
+    const PAD: f32 = 14.0; // py_1p5 + border
     const EST_W: f32 = 230.0; // panel width estimate (min 210 + labels)
     let (win_w, win_h) = win;
     let panel_h = |nodes: &[MenuNode]| nodes.iter().map(MenuNode::height).sum::<f32>() + PAD;
-    let root_y = at.1.min(win_h - panel_h(nodes) - MARGIN).max(MARGIN);
+    let available_h = (win_h - 2.0 * MARGIN).max(0.0);
+    let root_y = at.1.min(win_h - panel_h(nodes).min(available_h) - MARGIN).max(MARGIN);
     let root_x = at.0.min(win_w - EST_W - MARGIN).max(MARGIN);
     // Flyout: top aligned to its parent row, slid up just enough to fit.
     let fly_off = open_sub.and_then(|si| match nodes.get(si) {
         Some(MenuNode::Sub { items, .. }) => {
-            let off: f32 = nodes[..si].iter().map(MenuNode::height).sum();
-            Some(off.min(win_h - MARGIN - panel_h(items) - root_y).max(MARGIN - root_y))
+            let off: f32 = nodes[..si].iter().map(MenuNode::height).sum::<f32>() + scroll_y;
+            Some(off.min(win_h - MARGIN - panel_h(items).min(available_h) - root_y).max(MARGIN - root_y))
         }
         _ => None,
     });
@@ -4275,6 +4276,8 @@ struct ContextMenu {
     sel_root: Option<usize>,
     /// Highlighted row inside the open flyout (`None` = focus in the root).
     sel_sub: Option<usize>,
+    root_scroll: ScrollHandle,
+    sub_scroll: ScrollHandle,
 }
 
 /// In-progress inline rename of a file/folder.
@@ -4795,6 +4798,8 @@ struct Shuffle {
     /// banner; the generation lets a stale auto-dismiss leave a newer one be.
     notice: Option<String>,
     notice_gen: u64,
+    clipboard_notice: Option<String>,
+    clipboard_notice_gen: u64,
     /// Bumped per Sync Now; the running sync watch stops when it's stale.
     cloud_sync_gen: u64,
     /// Background copies/moves in flight (the progress panel).
@@ -5204,6 +5209,8 @@ impl Shuffle {
             cloud_busy: HashSet::new(),
             notice: None,
             notice_gen: 0,
+            clipboard_notice: None,
+            clipboard_notice_gen: 0,
             cloud_sync_gen: 0,
             jobs: Vec::new(),
             next_job_id: 0,
@@ -5266,6 +5273,8 @@ impl Shuffle {
             open_sub: None,
             sel_root: None,
             sel_sub: None,
+            root_scroll: ScrollHandle::new(),
+            sub_scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -5359,9 +5368,11 @@ impl Shuffle {
                             m.open_sub.and_then(|i| m.nodes.get(i))
                         {
                             m.sel_sub = step_menu_sel(items, m.sel_sub, delta);
+                            if let Some(i) = m.sel_sub { m.sub_scroll.scroll_to_item(i); }
                         }
                     } else {
                         m.sel_root = step_menu_sel(&m.nodes, m.sel_root, delta);
+                        if let Some(i) = m.sel_root { m.root_scroll.scroll_to_item(i); }
                         // Moving in the root closes any open flyout.
                         m.open_sub = None;
                     }
@@ -6791,6 +6802,9 @@ impl Shuffle {
                     })),
             )
             .child(div().flex_1())
+            .children(self.clipboard_notice.as_ref().map(|msg| {
+                div().min_w_0().truncate().text_color(rgb(t.text_muted)).child(msg.clone())
+            }))
             .children(clip.map(|c| {
                 div().px_1p5().rounded_full().bg(Theme::alpha(t.accent, 0x33)).text_color(rgb(t.text)).child(c)
             }))
@@ -7325,6 +7339,11 @@ impl Shuffle {
         });
         window.focus(&self.focus);
         cx.notify();
+    }
+
+    fn rename_for(&self, pane: usize, path: &Path) -> Option<(String, usize, Option<usize>, bool)> {
+        self.rename.as_ref().filter(|r| r.pane == pane && r.path == path)
+            .map(|r| (r.text.clone(), r.cursor, r.anchor, self.rename_error().is_some()))
     }
 
     /// Why the current rename text can't be committed (`None` = it can).
@@ -7994,6 +8013,23 @@ impl Shuffle {
             }
         })
         .detach();
+    }
+
+    /// Brief clipboard confirmation in the footer, without covering the title bar.
+    fn set_clipboard_notice(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.clipboard_notice_gen += 1;
+        let generation = self.clipboard_notice_gen;
+        self.clipboard_notice = Some(msg);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.clipboard_notice_gen == generation {
+                    this.clipboard_notice = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     /// Show a cloud status banner that clears itself after a few seconds.
@@ -8743,8 +8779,14 @@ impl Shuffle {
     fn render_context_menu(&self, viewport: gpui::Size<gpui::Pixels>, cx: &Context<Self>) -> impl IntoElement {
         let menu = self.context_menu.as_ref().expect("called only when open");
         let ms = menu_style();
-        let panel = move |rows: Vec<AnyElement>| {
+        let max_height = (f32::from(viewport.height) - 16.0).max(0.0);
+        let panel = move |id: &'static str, scroll: &ScrollHandle, rows: Vec<AnyElement>| {
             div()
+                .id(id)
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| cx.notify()))
                 .min_w(px(220.0))
                 .py_1p5()
                 .bg(ms.bg_rgba())
@@ -8781,6 +8823,7 @@ impl Shuffle {
             (menu.x, menu.y),
             &menu.nodes,
             menu.open_sub,
+            f32::from(menu.root_scroll.offset().y),
         );
         let (root_x, root_y, flip) = (layout.root_x, layout.root_y, layout.flip);
         let flyout = layout.fly_off.zip(menu.open_sub).and_then(|(off, si)| match menu.nodes.get(si) {
@@ -8819,8 +8862,8 @@ impl Shuffle {
                     .absolute()
                     .left(px(root_x))
                     .top(px(root_y))
-                    .child(div().relative().child(panel(root_rows)).when_some(flyout, |el, (off, rows)| {
-                        let fly = div().absolute().top(px(off)).child(panel(rows));
+                    .child(div().relative().child(panel("context-root-scroll", &menu.root_scroll, root_rows)).when_some(flyout, |el, (off, rows)| {
+                        let fly = div().absolute().top(px(off)).child(panel("context-sub-scroll", &menu.sub_scroll, rows));
                         el.child(if flip { fly.right_full().mr(px(2.0)) } else { fly.left_full().ml(px(2.0)) })
                     })),
             )
@@ -10842,7 +10885,7 @@ impl Shuffle {
                     let n = targets.len();
                     self.clipboard_cut = cut.then_some(targets);
                     let verb = if cut { "Cut" } else { "Copied" };
-                    self.set_notice(format!("{verb} {}{}", items_label(n), if cut { " — paste to move" } else { "" }), cx);
+                    self.set_clipboard_notice(format!("{verb} {}{}", items_label(n), if cut { " — paste to move" } else { "" }), cx);
                 }
             }
             KeyAction::PasteFiles | KeyAction::PasteMove => {
@@ -15914,6 +15957,8 @@ impl Shuffle {
             open_sub: None,
             sel_root: None,
             sel_sub: None,
+            root_scroll: ScrollHandle::new(),
+            sub_scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -16696,7 +16741,7 @@ impl Shuffle {
                             let rename_text = this
                                 .rename
                                 .as_ref()
-                                .filter(|r| r.path == target)
+                                .filter(|r| r.pane == pane && r.path == target)
                                 .map(|r| (r.text.clone(), r.cursor, r.anchor, this.rename_error().is_some()));
                             // Don't drag the row while it's being renamed.
                             let drag_target = if rename_text.is_some() {
@@ -16903,9 +16948,10 @@ impl Shuffle {
                                 } else {
                                     None
                                 };
+                                let rename_text = this.rename_for(pane, &target);
                                 cells.push(icon_cell(
                                     pane, name, target, is_dir, selected, ctx_active, cell_w, icon_px,
-                                    thumb, cx,
+                                    thumb, rename_text, cx,
                                 ));
                             }
                             out.push(div().flex().w_full().px_2().children(cells).into_any_element());
@@ -16948,7 +16994,8 @@ impl Shuffle {
                     || anchor.as_deref() == Some(target.as_path())
                     || tab.selection.contains(&target);
                 let ctx_active = self.is_ctx_target(&target);
-                rows.push(column_row(pane, i, &e.name, target, e.is_dir, selected, ctx_active, cx));
+                let rename_text = self.rename_for(pane, &target);
+                rows.push(column_row(pane, i, &e.name, target, e.is_dir, selected, ctx_active, rename_text, cx));
             }
             let vscroll = col_scroll(pane, i);
             let thumb = static_scrollbar_thumb(&vscroll);
@@ -17042,6 +17089,10 @@ impl Shuffle {
             let cloud = self.cloud_state(&target, is_dir);
             let selected = tab.selection.contains(&target);
             let nav_t = target.clone();
+            let label = match self.rename_for(pane, &target) {
+                Some(rename) => rename_field(&rename),
+                None => div().w_full().truncate().text_xs().text_color(rgb(t.text_muted)).child(name).into_any_element(),
+            };
             strip.push(
                 div()
                     .id(SharedString::from(format!("film:{}", target.to_string_lossy())))
@@ -17057,7 +17108,7 @@ impl Shuffle {
                     .when(selected, |s| s.bg(rgb(t.selected)))
                     .hover(|s| s.bg(rgb(t.hover)))
                     .child(cloud_badged_icon(icon_element_sized(&target, is_dir, 44.0), cloud, 16.0))
-                    .child(div().w_full().truncate().text_xs().text_color(rgb(t.text_muted)).child(name))
+                    .child(label)
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         let mods = ev.modifiers();
                         if mods.platform {
@@ -20264,6 +20315,52 @@ fn empty_hint(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
+// Shared inline editor for every file presentation.
+fn rename_field(rename_text: &(String, usize, Option<usize>, bool)) -> AnyElement {
+    let t = theme();
+    let (txt, cursor, anchor, invalid) = rename_text;
+    let edge = if *invalid { RENAME_ERR_COLOR } else { t.accent };
+    let field = div()
+        .flex_1()
+        .min_w_0()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(t.bg))
+        .border_1()
+        .border_color(rgb(edge))
+        .text_color(rgb(if *invalid { RENAME_ERR_COLOR } else { t.text }))
+        .flex()
+        .items_center();
+    let n = txt.chars().count();
+    let cursor = (*cursor).min(n);
+    let sel = anchor
+        .filter(|&a| a != cursor)
+        .map(|a| (a.min(cursor), a.max(cursor)));
+    if let Some((lo, hi)) = sel {
+        // Highlighted selection between the plain head and tail.
+        let (bl, bh) = (char_byte(txt, lo), char_byte(txt, hi));
+        field
+            .child(div().flex_none().child(txt[..bl].to_string()))
+            .child(
+                div()
+                    .flex_none()
+                    .bg(Theme::alpha(edge, 0x66))
+                    .rounded_sm()
+                    .child(txt[bl..bh].to_string()),
+            )
+            .child(div().flex_none().child(txt[bh..].to_string()))
+            .into_any_element()
+    } else {
+        // Static caret at the cursor position.
+        let b = char_byte(txt, cursor);
+        field
+            .child(div().flex_none().child(txt[..b].to_string()))
+            .child(div().flex_none().w(px(1.5)).h(px(14.0)).bg(rgb(t.text)))
+            .child(div().flex_none().child(txt[b..].to_string()))
+            .into_any_element()
+    }
+}
+
 /// One clickable listing row in the main pane: icon · name · kind · date · size.
 #[allow(clippy::too_many_arguments)]
 fn file_row(
@@ -20303,57 +20400,10 @@ fn file_row(
     let kind = kind_label(name, is_dir);
     let name_color = if is_dir { dir_name_color(&t) } else { t.text };
     let meta_color = rgb(t.text_muted);
-    // The name element: an editable field while renaming, else the label.
     let name_el: AnyElement = match &rename_text {
-        Some((txt, cursor, anchor, invalid)) => {
-            let edge = if *invalid { RENAME_ERR_COLOR } else { t.accent };
-            let field = div()
-                .flex_1()
-                .min_w_0()
-                .px_1()
-                .rounded_sm()
-                .bg(rgb(t.bg))
-                .border_1()
-                .border_color(rgb(edge))
-                .text_color(rgb(if *invalid { RENAME_ERR_COLOR } else { t.text }))
-                .flex()
-                .items_center();
-            let n = txt.chars().count();
-            let cursor = (*cursor).min(n);
-            let sel = anchor
-                .filter(|&a| a != cursor)
-                .map(|a| (a.min(cursor), a.max(cursor)));
-            if let Some((lo, hi)) = sel {
-                // Highlighted selection between the plain head and tail.
-                let (bl, bh) = (char_byte(txt, lo), char_byte(txt, hi));
-                field
-                    .child(div().flex_none().child(txt[..bl].to_string()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .bg(Theme::alpha(edge, 0x66))
-                            .rounded_sm()
-                            .child(txt[bl..bh].to_string()),
-                    )
-                    .child(div().flex_none().child(txt[bh..].to_string()))
-                    .into_any_element()
-            } else {
-                // Static caret at the cursor position.
-                let b = char_byte(txt, cursor);
-                field
-                    .child(div().flex_none().child(txt[..b].to_string()))
-                    .child(div().flex_none().w(px(1.5)).h(px(14.0)).bg(rgb(t.text)))
-                    .child(div().flex_none().child(txt[b..].to_string()))
-                    .into_any_element()
-            }
-        }
-        None => div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(rgb(name_color))
-            .child(name.to_string())
-            .into_any_element(),
+        Some(rename) => rename_field(rename),
+        None => div().flex_1().min_w_0().truncate().text_color(rgb(name_color))
+            .child(name.to_string()).into_any_element(),
     };
 
     div()
@@ -20456,6 +20506,7 @@ fn icon_cell(
     cell_w: f32,
     icon_px: f32,
     thumb: Option<Arc<RenderImage>>,
+    rename_text: Option<(String, usize, Option<usize>, bool)>,
     cx: &Context<Shuffle>,
 ) -> AnyElement {
     let t = theme();
@@ -20464,6 +20515,13 @@ fn icon_cell(
     let ctx_t = target.clone();
     let click_t = target.clone();
     let hover_t = target.clone();
+    let renaming = rename_text.is_some();
+    let label = match &rename_text {
+        Some(rename) => rename_field(rename),
+        None => div().w(px(cell_w - 16.0)).truncate().text_center()
+            .text_color(rgb(if is_dir { dir_name_color(&t) } else { t.text }))
+            .child(name).into_any_element(),
+    };
     let mut cell = div()
         .id(SharedString::from(format!("cell:{}", target.to_string_lossy())))
         .flex_none()
@@ -20501,7 +20559,9 @@ fn icon_cell(
                     f64::from(ev.position.x) as f32,
                     f64::from(ev.position.y) as f32,
                 );
-                this.drag_candidate = Some((pane, press_t.clone(), (x, y)));
+                if !renaming {
+                    this.drag_candidate = Some((pane, press_t.clone(), (x, y)));
+                }
                 cx.stop_propagation();
             }),
         )
@@ -20523,18 +20583,9 @@ fn icon_cell(
                 }),
         )
         .child(
-            // Centred under the icon, like Finder's icon view: left-aligned
-            // text made short names look scattered across the cell. The width
-            // is explicit so the ellipsis actually truncates (a percentage
-            // width measures against the content and clipped both ends).
-            div()
-                .w(px(cell_w - 16.0))
-                .truncate()
-                .text_center()
-                .text_size(px(icon_label_px(icon_px)))
-                .text_color(rgb(if is_dir { dir_name_color(&t) } else { t.text }))
+            div().w(px(cell_w - 16.0)).text_size(px(icon_label_px(icon_px)))
                 .when_some(icon_label_font(), |d, family| d.font_family(family))
-                .child(name),
+                .child(label),
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             this.click_entry(pane, click_t.clone(), is_dir, ev, cx);
@@ -20569,10 +20620,17 @@ fn column_row(
     is_dir: bool,
     selected: bool,
     ctx_active: bool,
+    rename_text: Option<(String, usize, Option<usize>, bool)>,
     cx: &Context<Shuffle>,
 ) -> AnyElement {
     let t = theme();
     let icon = icon_element(&target, is_dir);
+    let label = match &rename_text {
+        Some(rename) => rename_field(rename),
+        None => div().flex_1().min_w_0().truncate()
+            .text_color(rgb(if is_dir { dir_name_color(&t) } else { t.text }))
+            .child(name.to_string()).into_any_element(),
+    };
     let click_t = target.clone();
     let ctx_t = target.clone();
     div()
@@ -20587,14 +20645,7 @@ fn column_row(
         .when(ctx_active && !selected, |s| s.bg(rgb(t.hover)))
         .hover(|s| s.bg(rgb(t.hover)))
         .child(div().flex_none().w(px(ICON_W)).flex().justify_center().child(icon))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(rgb(if is_dir { dir_name_color(&t) } else { t.text }))
-                .child(name.to_string()),
-        )
+        .child(label)
         .when(is_dir, |r| {
             r.child(div().flex_none().text_color(rgb(t.text_dim)).child("›"))
         })
@@ -28956,19 +29007,38 @@ mod tests {
         nodes.push(item());
         let win = (1100.0, 720.0);
         // Opened near the bottom: root is clamped up by its own height only.
-        let closed = menu_layout(win, (300.0, 650.0), &nodes, None);
-        let open = menu_layout(win, (300.0, 650.0), &nodes, Some(10));
+        let closed = menu_layout(win, (300.0, 650.0), &nodes, None, 0.0);
+        let open = menu_layout(win, (300.0, 650.0), &nodes, Some(10), 0.0);
         assert_eq!((closed.root_x, closed.root_y), (open.root_x, open.root_y), "opening the flyout moved the root");
-        let root_h = 12.0 * MENU_ROW_H + 10.0;
+        let root_h = 12.0 * MENU_ROW_H + 14.0;
         assert!(closed.root_y + root_h <= 720.0 - 8.0 + 0.01);
         // The tall flyout slid up to fit inside the window.
-        let fly_h = 8.0 * MENU_ROW_H + 10.0;
+        let fly_h = 8.0 * MENU_ROW_H + 14.0;
         let off = open.fly_off.unwrap();
         assert!(open.root_y + off + fly_h <= 720.0 - 8.0 + 0.01);
         assert!(off < 10.0 * MENU_ROW_H, "flyout should slide up from its parent row");
         // Near the right edge the flyout flips to the left.
-        assert!(menu_layout(win, (1000.0, 100.0), &nodes, Some(10)).flip);
-        assert!(!menu_layout(win, (200.0, 100.0), &nodes, Some(10)).flip);
+        assert!(menu_layout(win, (1000.0, 100.0), &nodes, Some(10), 0.0).flip);
+        assert!(!menu_layout(win, (200.0, 100.0), &nodes, Some(10), 0.0).flip);
+    }
+
+    #[test]
+    fn oversized_context_menu_fits_window_and_tracks_scrolled_submenu() {
+        let mut nodes: Vec<MenuNode> = (0..18).map(|_| MenuNode::Disabled("item".into())).collect();
+        nodes.insert(4, MenuNode::Sep);
+        nodes.push(MenuNode::Sub { label: "More".into(), items: (0..30).map(|_| MenuNode::Disabled("item".into())).collect() });
+        let win = (900.0, 400.0);
+        let root = menu_layout(win, (100.0, 300.0), &nodes, None, 0.0);
+        assert_eq!(root.root_y, 8.0);
+        assert_eq!(nodes[4].height(), 13.0);
+        let short_sub = vec![MenuNode::Sub { label: "More".into(), items: vec![MenuNode::Disabled("x".into())] }];
+        let mut scrolled = nodes;
+        scrolled[19] = MenuNode::Disabled("item".into());
+        scrolled.insert(10, short_sub.into_iter().next().unwrap());
+        let unscrolled = menu_layout(win, (100.0, 300.0), &scrolled, Some(10), 0.0);
+        let moved = menu_layout(win, (100.0, 300.0), &scrolled, Some(10), -50.0);
+        assert_eq!(unscrolled.root_y, moved.root_y);
+        assert!((unscrolled.fly_off.unwrap() - moved.fly_off.unwrap() - 50.0).abs() < 0.01);
     }
 
     #[test]
