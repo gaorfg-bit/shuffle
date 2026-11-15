@@ -377,6 +377,8 @@ struct Prefs {
     icon_label_font: u8,
     /// Size of those labels, in percent of the zoom-derived size.
     icon_label_scale: u8,
+    /// Custom pack texture limit in physical pixels; zero selects Retina-aware automatic quality.
+    custom_icon_quality: u16,
     /// Show the always-on "Filter" pill in the bottom-right (/ still works).
     show_filter_button: bool,
     /// Show a live frame-rate meter in the top-right (debug; costs some CPU).
@@ -426,6 +428,7 @@ impl Default for Prefs {
             folder_color: 0,
             icon_label_font: 0,
             icon_label_scale: 100,
+            custom_icon_quality: 0,
             show_filter_button: true,
             show_fps: false,
             script_actions: false,
@@ -466,6 +469,7 @@ thread_local! {
         folder_color: 0,
         icon_label_font: 0,
         icon_label_scale: 100,
+        custom_icon_quality: 0,
         show_filter_button: true,
         show_fps: false,
         script_actions: false,
@@ -512,6 +516,14 @@ fn apply_prefs(p: Prefs, cx: &mut App) {
     } else if p.thumbs_covers != before.thumbs_covers || p.thumbs_video != before.thumbs_video {
         thumb_cache_clear();
         clear_thumb_wanted(None);
+    }
+    if p.custom_icon_quality != before.custom_icon_quality {
+        invalidate_pack_quality();
+        MAIN_VIEW.with(|v| {
+            if let Some(view) = v.borrow().as_ref().and_then(|v| v.upgrade()) {
+                view.update(cx, |this, cx| { this.prewarm_icons(cx); cx.notify(); });
+            }
+        });
     }
     cx.set_global(PrefsGlobal(p));
     cx.refresh_windows();
@@ -788,14 +800,108 @@ fn pack_icon_path(key: &str) -> Option<PathBuf> {
     None
 }
 
-/// Decode an image file from disk into a 128px GPUI icon (for pack icons).
+/// PNGs decode at source resolution; only the final texture is reduced.
+fn decode_pack_image(path: &Path, target: u32) -> Option<Arc<RenderImage>> {
+    let decoded = image::load_from_memory(&fs::read(path).ok()?).ok()?;
+    let side = target.min(decoded.width().max(decoded.height()));
+    let fitted = decoded.resize(side, side, image::imageops::FilterType::Lanczos3);
+    render_image_from_rgba(fitted.to_rgba8())
+}
+
 fn decode_image_file(path: &Path) -> Option<Arc<RenderImage>> {
-    let bytes = fs::read(path).ok()?;
-    decode_icon(&bytes)
+    decode_pack_image(path, pack_texture_target())
+}
+
+fn automatic_pack_target(points: f32, scale: f32) -> u32 {
+    let physical = (points * scale).ceil();
+    if physical <= 128.0 { 128 } else if physical <= 256.0 { 256 } else { 512 }
+}
+
+thread_local! {
+    static PACK_TEXTURE_TARGET: std::cell::Cell<u32> = const { std::cell::Cell::new(128) };
+    static PACK_FRAME_DEMAND: std::cell::Cell<u32> = const { std::cell::Cell::new(128) };
+    static PACK_FRAME_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    static PACK_FRAME_AUTOMATIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ICON_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ICON_VERSIONS: RefCell<HashMap<String, (u64, u32)>> = RefCell::new(HashMap::new());
+    static ICON_PENDING: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    static ICON_QUEUE: RefCell<std::collections::VecDeque<PackIconJob>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    static ICON_WORKER_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ICON_GPU_GARBAGE: RefCell<Vec<Arc<RenderImage>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn pack_texture_target() -> u32 {
+    match prefs().custom_icon_quality { 128 => 128, 256 => 256, 512 => 512, _ => PACK_TEXTURE_TARGET.with(|t| t.get()) }
+}
+
+fn pack_target_for_key(key: &str, target: u32) -> u32 {
+    if prefs().custom_icon_quality == 0 && key.starts_with("fav:") { 128 } else { target }
+}
+
+fn clear_folder_tints() {
+    let old: Vec<_> = FOLDER_TINTS.with(|c| c.borrow_mut().drain().map(|(_, v)| v).collect());
+    ICON_GPU_GARBAGE.with(|q| q.borrow_mut().extend(old));
+}
+
+struct PackIconJob {
+    key: String,
+    path: PathBuf,
+    pack: Option<PathBuf>,
+    target: u32,
+    epoch: u64,
+}
+
+struct IconWorkerGuard;
+impl Drop for IconWorkerGuard {
+    fn drop(&mut self) {
+        ICON_WORKER_RUNNING.with(|r| r.set(false));
+        ICON_PENDING.with(|p| p.borrow_mut().clear());
+        ICON_QUEUE.with(|q| q.borrow_mut().clear());
+    }
+}
+
+fn advance_icon_epoch() {
+    ICON_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+    ICON_VERSIONS.with(|v| v.borrow_mut().clear());
+    ICON_PENDING.with(|p| p.borrow_mut().clear());
+    ICON_QUEUE.with(|q| q.borrow_mut().clear());
+}
+
+fn retire_cached_icon(key: &str) {
+    let old = ICON_CACHE.with(|c| c.borrow_mut().remove(key)).flatten();
+    if let Some(old) = old { ICON_GPU_GARBAGE.with(|q| q.borrow_mut().push(old)); }
+    ICON_VERSIONS.with(|v| v.borrow_mut().remove(key));
+}
+
+fn invalidate_pack_quality() {
+    advance_icon_epoch();
+    let keys: Vec<_> = ICON_CACHE.with(|c| c.borrow().keys().filter(|k| pack_icon_path(k).is_some()).cloned().collect());
+    for key in keys { retire_cached_icon(&key); }
+    clear_folder_tints();
 }
 
 fn clear_icon_cache() {
-    ICON_CACHE.with(|c| c.borrow_mut().clear());
+    advance_icon_epoch();
+    let old: Vec<_> = ICON_CACHE.with(|c| c.borrow_mut().drain().filter_map(|(_, v)| v).collect());
+    ICON_GPU_GARBAGE.with(|q| q.borrow_mut().extend(old));
+    clear_folder_tints();
+}
+
+fn replace_cached_icon(key: String, image: Option<Arc<RenderImage>>) {
+    if key == FOLDER_KEY { clear_folder_tints(); }
+    let old = ICON_CACHE.with(|c| c.borrow_mut().insert(key, image)).flatten();
+    if let Some(old) = old { ICON_GPU_GARBAGE.with(|q| q.borrow_mut().push(old)); }
+}
+
+fn finish_icon_job(key: String, image: Option<Arc<RenderImage>>, pack: bool, epoch: u64, target: u32) -> bool {
+    if ICON_EPOCH.with(|e| e.get()) != epoch { return false; }
+    ICON_PENDING.with(|p| p.borrow_mut().remove(&key));
+    if pack { ICON_VERSIONS.with(|v| v.borrow_mut().insert(key.clone(), (epoch, target))); }
+    // A corrupt pack must not remove a valid native fallback.
+    if image.is_some() || lookup_cached(&key).is_none() {
+        replace_cached_icon(key, image);
+    }
+    true
 }
 
 // ----- keybindings -----------------------------------------------------------
@@ -2892,7 +2998,18 @@ impl Settings {
             settings_section(
                 "Icon Pack",
                 Some("Replace macOS file icons with your own image set."),
-                vec![icon_pack_row],
+                vec![icon_pack_row, div().flex().flex_col().gap_2()
+                    .child("Qualité des icônes personnalisées")
+                    .child(div().flex().gap_2().children([(0u16, "Automatique"), (128, "128 px"), (256, "256 px"), (512, "512 px")].into_iter().map(|(quality, label)| {
+                        div().id(("pack-quality", quality as usize)).px_3().py_1().rounded_md().cursor_pointer()
+                            .bg(rgb(if prefs().custom_icon_quality == quality { t.selected } else { t.surface }))
+                            .border_1().border_color(rgb(if prefs().custom_icon_quality == quality { t.accent } else { t.border }))
+                            .child(label).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                let mut p = prefs(); p.custom_icon_quality = quality; apply_prefs(p, cx);
+                            }))
+                    })))
+                    .child(div().text_xs().text_color(rgb(t.text_dim)).child("Automatique adapte la netteté au zoom et à l’écran Retina, sans changer la taille des icônes."))
+                    .into_any_element()],
             ),
             settings_section(
                 "Thumbnails",
@@ -14709,66 +14826,61 @@ impl Shuffle {
     /// thread, one file-type at a time, yielding between each so scrolling stays
     /// smooth. Until an icon is ready the row shows the emoji placeholder.
     fn prewarm_icons(&self, cx: &mut Context<Self>) {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut jobs: Vec<(String, PathBuf)> = Vec::new();
-        ICON_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            let mut has_dir = false;
-            // Warm icons for the active tab of every visible pane.
-            for pane in &self.panes {
-                let tab = pane.active_tab();
-                for entry in &tab.entries {
-                    if entry.is_dir {
-                        has_dir = true;
-                        continue;
-                    }
-                    let path = tab.current_dir.join(&entry.name);
-                    if let Some(key) = icon_key(&path) {
-                        // Skip types we've already built or already queued.
-                        if cache.contains_key(&key) || !seen.insert(key.clone()) {
-                            continue;
-                        }
-                        jobs.push((key, path));
-                    }
-                }
-            }
-            // The shared generic folder icon, built once for all directories.
-            if has_dir && !cache.contains_key(FOLDER_KEY) {
-                jobs.push((FOLDER_KEY.to_string(), folder_dir_path()));
-            }
-        });
-        if jobs.is_empty() {
-            return;
+        let target = pack_texture_target();
+        let epoch = ICON_EPOCH.with(|e| e.get());
+        let mut candidates = vec![(FOLDER_KEY.to_string(), folder_dir_path()), (FILE_KEY.to_string(), file_probe_path())];
+        for (_, slug) in SIDEBAR_FAVORITES {
+            if pack_icon_path(&fav_key(slug)).is_some() { candidates.push((fav_key(slug), fav_path(slug))); }
         }
-
-        cx.spawn(async move |this, cx| {
-            for (key, path) in jobs {
-                // An active icon pack overrides the macOS icon. Pack images are
-                // read + decoded entirely off the main thread.
-                let built = if let Some(pack_file) = pack_icon_path(&key) {
-                    cx.background_spawn(async move { decode_image_file(&pack_file) })
-                        .await
-                } else {
-                    // AppKit's icon fetch must stay on the main thread (calling it
-                    // off-main can deadlock), but it's the cheap part. The heavy
-                    // decode/resize runs on a background thread.
-                    let tiff = icon_tiff(&path);
-                    match tiff {
-                        Some(t) => cx.background_spawn(async move { decode_icon(&t) }).await,
-                        None => None,
-                    }
-                };
-                ICON_CACHE.with(|cache| {
-                    cache.borrow_mut().insert(key, built);
-                });
-                // Repaint so the freshly-built icon appears; stop if the view
-                // is gone. (The decode already happened off-thread above.)
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
+        for pane in &self.panes {
+            let tab = pane.active_tab();
+            for entry in &tab.entries {
+                if !entry.is_dir {
+                    let path = tab.current_dir.join(&entry.name);
+                    if let Some(key) = icon_key(&path) { candidates.push((key, path)); }
                 }
             }
-        })
-        .detach();
+        }
+        // Keep only one pack resolution per type, and retire types no longer
+        // used by either active pane. Native icons retain their existing cache.
+        let wanted: HashSet<_> = candidates.iter().map(|(key, _)| key.clone()).collect();
+        let unused: Vec<_> = ICON_CACHE.with(|c| c.borrow().keys().filter(|key| !wanted.contains(*key) && pack_icon_path(key).is_some()).cloned().collect());
+        for key in unused { retire_cached_icon(&key); }
+        let mut seen = HashSet::new();
+        for (key, path) in candidates {
+            // Deduplicate BEFORE filesystem probes, including cached types.
+            if !seen.insert(key.clone()) { continue; }
+            let target = pack_target_for_key(&key, target);
+            let current = ICON_VERSIONS.with(|v| v.borrow().get(&key).copied() == Some((epoch, target)));
+            if current || ICON_PENDING.with(|p| p.borrow().get(&key).copied() == Some(epoch)) { continue; }
+            let pack = pack_icon_path(&key);
+            let cached = ICON_CACHE.with(|c| c.borrow().contains_key(&key));
+            if cached && pack.is_none() { continue; }
+            ICON_PENDING.with(|p| p.borrow_mut().insert(key.clone(), epoch));
+            ICON_QUEUE.with(|q| q.borrow_mut().push_back(PackIconJob { key, path, pack, target, epoch }));
+        }
+        if ICON_QUEUE.with(|q| q.borrow().is_empty()) || ICON_WORKER_RUNNING.with(|r| r.replace(true)) { return; }
+        cx.spawn(async move |this, cx| {
+            let _guard = IconWorkerGuard;
+            loop {
+                let Some(PackIconJob { key, path, pack, target, epoch }) = ICON_QUEUE.with(|q| q.borrow_mut().pop_front()) else { break; };
+                if ICON_EPOCH.with(|e| e.get()) != epoch { continue; }
+                let is_pack = pack.is_some();
+                let mut built = if let Some(file) = pack {
+                    cx.background_spawn(async move { decode_pack_image(&file, target) }).await
+                } else { None };
+                if ICON_EPOCH.with(|e| e.get()) != epoch { continue; }
+                if built.is_none() {
+                    // Native fetching stays on the UI thread; decoding stays off it.
+                    built = match icon_tiff(&path) {
+                        Some(tiff) => cx.background_spawn(async move { decode_icon(&tiff) }).await,
+                        None => None,
+                    };
+                }
+                if !finish_icon_job(key, built, is_pack, epoch, target) { continue; }
+                if this.update(cx, |_, cx| cx.notify()).is_err() { break; }
+            }
+        }).detach();
     }
 
     /// Move bookmark `from` to position `to` (drag-and-drop / Move Up / Down).
@@ -17276,6 +17388,34 @@ impl EntityInputHandler for Shuffle {
 impl Render for Shuffle {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        PACK_FRAME_AUTOMATIC.with(|a| a.set(icon_pack().is_some() && prefs().custom_icon_quality == 0));
+        PACK_FRAME_SCALE.with(|s| s.set(window.scale_factor()));
+        // Seed demand even when GPUI reuses cached virtual-list elements.
+        let points = self.panes.iter().map(|pane| {
+            let tab = pane.active_tab();
+            match tab.view {
+                ViewMode::Icons => icon_zoom_metrics(tab.zoom).1,
+                ViewMode::Gallery => 128.0,
+                _ => 16.0,
+            }
+        }).fold(if prefs().preview { 128.0f32 } else { 16.0f32 }, f32::max);
+        let demand = automatic_pack_target(points, window.scale_factor());
+        PACK_FRAME_DEMAND.with(|d| d.set(demand));
+        if icon_pack().is_some() {
+            let view = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                if icon_pack().is_none() { return; }
+                let desired = if prefs().custom_icon_quality == 0 {
+                    PACK_FRAME_DEMAND.with(|d| d.get())
+                } else { u32::from(prefs().custom_icon_quality) };
+                if PACK_TEXTURE_TARGET.with(|t| t.replace(desired)) != desired {
+                    advance_icon_epoch();
+                    let _ = view.update(cx, |this, cx| { this.prewarm_icons(cx); cx.notify(); });
+                }
+            });
+        }
+        let old_icons = ICON_GPU_GARBAGE.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for image in old_icons { let _ = window.drop_image(image); }
         // Free the textures of every thumbnail the cache dropped since the last
         // frame. Paint is the only place with the window's sprite atlas at hand.
         thumb_release_gpu(window);
@@ -20672,6 +20812,11 @@ fn cloud_badged_icon(icon: AnyElement, cloud: CloudSync, badge: f32) -> AnyEleme
 
 /// Like [`icon_element`] but at an explicit pixel size (for the icon/gallery views).
 fn icon_element_sized(path: &Path, is_dir: bool, size: f32) -> AnyElement {
+    if PACK_FRAME_AUTOMATIC.with(|a| a.get()) {
+        let target = automatic_pack_target(size, PACK_FRAME_SCALE.with(|s| s.get()));
+        PACK_FRAME_DEMAND.with(|d| d.set(d.get().max(target)));
+    }
+
     // Cache-only lookup — never build on the render thread. Directories use the
     // shared generic folder icon (built synchronously at startup, so no emoji
     // placeholder). Files use their type-specific icon once the background
@@ -20811,7 +20956,7 @@ fn ensure_sidebar_icons() {
         }
         // Only cache a hit: caching "no pack icon" would hide a pack installed
         // later in the same session.
-        if let Some(icon) = pack_icon_path(&key).and_then(|p| decode_image_file(&p)) {
+        if let Some(icon) = pack_icon_path(&key).and_then(|p| decode_pack_image(&p, pack_target_for_key(&key, pack_texture_target()))) {
             ICON_CACHE.with(|c| {
                 c.borrow_mut().insert(key, Some(icon));
             });
@@ -27027,10 +27172,10 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\n",
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\ncustom_icon_quality={}\n",
             p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
             p.sidebar_icon, p.dir_text, p.sidebar_text, p.folder_color, p.icon_label_font,
-            p.icon_label_scale
+            p.icon_label_scale, p.custom_icon_quality
         );
         let _ = fs::write(&file, body);
     }
@@ -27196,6 +27341,7 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         "folder_color" => {
             p.folder_color = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
         }
+        "custom_icon_quality" => p.custom_icon_quality = match v.parse::<u16>() { Ok(n @ (128 | 256 | 512)) => n, _ => 0 },
         "icon_label_font" => p.icon_label_font = v.parse::<u8>().unwrap_or(0).min(3),
         "icon_label_scale" => {
             p.icon_label_scale = v.parse::<u32>().unwrap_or(100).clamp(80, 130) as u8;
@@ -27787,6 +27933,80 @@ fn open_main_window(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_pack_quality_uses_device_pixels_and_validates_preferences() {
+        for (points, scale, expected) in [(40.,1.,128),(52.,2.,128),(76.,2.,256),(180.,1.,256),(180.,2.,512),(260.,2.,512)] {
+            assert_eq!(automatic_pack_target(points,scale),expected);
+        }
+        let mut p=Prefs::default(); assert_eq!(p.custom_icon_quality,0);
+        for (value,expected) in [("128",128),("256",256),("512",512),("1024",0),("bad",0),("0",0)] {
+            apply_pref_line(&mut p,"custom_icon_quality",value); assert_eq!(p.custom_icon_quality,expected);
+        }
+    }
+
+    #[test]
+    fn stale_pack_results_are_rejected_and_tints_and_gpu_images_are_retired() {
+        clear_icon_cache();
+        let old=Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(128,128))]));
+        replace_cached_icon(FOLDER_KEY.into(),Some(old.clone()));
+        FOLDER_TINTS.with(|c| c.borrow_mut().insert(1,old.clone()));
+        let epoch=ICON_EPOCH.with(|e|e.get()); advance_icon_epoch();
+        let fresh=Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(512,512))]));
+        assert!(finish_icon_job(FOLDER_KEY.into(),Some(fresh),true,epoch+1,512));
+        assert!(FOLDER_TINTS.with(|c|c.borrow().is_empty()));
+        assert!(ICON_GPU_GARBAGE.with(|q|!q.borrow().is_empty()));
+        assert!(!finish_icon_job(FOLDER_KEY.into(),Some(old),true,epoch,128));
+        assert_eq!(lookup_cached(FOLDER_KEY).unwrap().size(0).width.0,512);
+        clear_icon_cache(); ICON_GPU_GARBAGE.with(|q|q.borrow_mut().clear());
+    }
+
+    #[test]
+    fn epoch_change_replaces_queue_without_unlocking_inflight_worker() {
+        clear_icon_cache(); ICON_WORKER_RUNNING.with(|r|r.set(true));
+        let epoch=ICON_EPOCH.with(|e|e.get());
+        ICON_QUEUE.with(|q|q.borrow_mut().push_back(PackIconJob { key:"old".into(),path:PathBuf::new(),pack:None,target:128,epoch }));
+        advance_icon_epoch();
+        assert!(ICON_WORKER_RUNNING.with(|r|r.get()));
+        assert!(ICON_QUEUE.with(|q|q.borrow().is_empty()));
+        drop(IconWorkerGuard);
+        assert!(!ICON_WORKER_RUNNING.with(|r|r.get()));
+    }
+
+    #[test]
+    fn failed_pack_decode_keeps_a_native_fallback_and_marks_the_request_done() {
+        clear_icon_cache();
+        let image=Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(128,128))]));
+        replace_cached_icon(FOLDER_KEY.into(),Some(image.clone()));
+        let epoch=ICON_EPOCH.with(|e|e.get());
+        assert!(finish_icon_job(FOLDER_KEY.into(),None,true,epoch,512));
+        assert!(Arc::ptr_eq(&lookup_cached(FOLDER_KEY).unwrap(),&image));
+        assert_eq!(ICON_VERSIONS.with(|v|v.borrow().get(FOLDER_KEY).copied()),Some((epoch,512)));
+        clear_icon_cache(); ICON_GPU_GARBAGE.with(|q|q.borrow_mut().clear());
+    }
+
+    #[test]
+    fn quality_change_retires_pack_images_and_keeps_native_icons() {
+        clear_icon_cache(); let d=scratch("pack-invalidation");
+        fs::write(d.join("png.png"),b"marker").unwrap(); let before=icon_pack(); set_active_icon_pack(Some(d.clone()));
+        let image=Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(512,512))]));
+        replace_cached_icon("png".into(),Some(image.clone())); replace_cached_icon("native-only".into(),Some(image));
+        invalidate_pack_quality(); assert!(lookup_cached("png").is_none()); assert!(lookup_cached("native-only").is_some());
+        assert!(ICON_GPU_GARBAGE.with(|q|!q.borrow().is_empty()));
+        set_active_icon_pack(before); clear_icon_cache(); ICON_GPU_GARBAGE.with(|q|q.borrow_mut().clear()); fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn pack_quality_sets_physical_texture_and_preserves_source_limits() {
+        let d=scratch("pack-quality"); let file=d.join("icon.png"); let before=prefs();
+        for (quality, source, expected) in [("512",(512,512),(512,512)), ("256",(512,512),(256,256)), ("128",(64,64),(64,64)), ("256",(80,40),(80,40))] {
+            image::RgbaImage::from_pixel(source.0,source.1,image::Rgba([80,120,160,255])).save(&file).unwrap();
+            let mut p=before; apply_pref_line(&mut p,"custom_icon_quality",quality); set_active_prefs(p);
+            let decoded=decode_image_file(&file).unwrap();
+            assert_eq!((decoded.size(0).width.0,decoded.size(0).height.0),(expected.0 as i32,expected.1 as i32));
+        }
+        set_active_prefs(before); fs::remove_dir_all(d).unwrap();
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("shuffle-test-{name}-{}", std::process::id()));
