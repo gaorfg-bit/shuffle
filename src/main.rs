@@ -2331,8 +2331,31 @@ impl Settings {
             ),
             settings_section(
                 "Developer",
-                Some("Diagnostics for checking performance."),
-                vec![toggle_row(
+                Some("Diagnostics for checking performance and reporting a bug."),
+                vec![
+                    reset_button(
+                        "open-log-folder",
+                        "Open log folder",
+                        cx.listener(|_, _: &ClickEvent, _, _| {
+                            let dir = log_dir();
+                            let _ = fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("open").arg(&dir).spawn();
+                        }),
+                    )
+                    .into_any_element(),
+                    reset_button(
+                        "export-diagnostics",
+                        "Export diagnostics…",
+                        cx.listener(|_, _: &ClickEvent, _, _| {
+                            // Writes the in-memory log plus a short environment
+                            // summary, then reveals the file in Finder.
+                            if let Some(path) = export_diagnostics() {
+                                let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+                            }
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row(
                     "tg-show-fps",
                     "Frame rate meter",
                     "Show a live FPS readout in the top-right of the explorer window. Forces continuous redraws to measure them, so it uses some CPU while on \u{2014} meant for checking smoothness, not everyday use.",
@@ -5707,7 +5730,7 @@ impl Shuffle {
                     }
                     Err(e) => {
                         this.tab_mut(pane).entries.clear();
-                        this.remote_error = Some(e);
+                        this.remote_error = Some(report_error(e));
                     }
                 }
                 cx.notify();
@@ -5733,7 +5756,7 @@ impl Shuffle {
                         }
                     }
                     Err(e) => {
-                        this.remote_error = Some(e);
+                        this.remote_error = Some(report_error(e));
                         cx.notify();
                     }
                 }
@@ -5792,7 +5815,7 @@ impl Shuffle {
                         this.reload_pane(pane, cx);
                     }
                     Err(e) => {
-                        this.remote_error = Some(e);
+                        this.remote_error = Some(report_error(e));
                         cx.notify();
                     }
                 }
@@ -6167,7 +6190,7 @@ impl Shuffle {
                             let _ = Command::new("open").arg(&local).spawn();
                         }
                     }
-                    Err(e) => this.remote_error = Some(format!("Download failed: {e}")),
+                    Err(e) => this.remote_error = Some(report_error(format!("Download failed: {e}"))),
                 }
                 cx.notify();
             });
@@ -6227,7 +6250,7 @@ impl Shuffle {
                     failed += usize::from(r.is_err());
                 }
                 if failed > 0 {
-                    self.remote_error = Some(format!("Couldn't delete {}", items_label(failed)));
+                    self.remote_error = Some(report_error(format!("Couldn't delete {}", items_label(failed))));
                 }
                 self.refresh_pane(pane, cx);
             } else {
@@ -6368,7 +6391,7 @@ impl Shuffle {
                     }
                 }
                 if let Some(e) = out.err {
-                    this.remote_error = Some(e);
+                    this.remote_error = Some(report_error(e));
                 }
                 this.refresh_all_panes(cx);
             });
@@ -7930,7 +7953,7 @@ impl Shuffle {
                     let _ = this.update(cx, |this, cx| {
                         if this.cloud_sync_gen == sync_gen {
                             this.notice = None;
-                            this.remote_error = Some(err);
+                            this.remote_error = Some(report_error(err));
                             cx.notify();
                         }
                     });
@@ -8094,7 +8117,7 @@ impl Shuffle {
                     this.cloud_busy.remove(f);
                 }
                 if let Some(e) = err.filter(|e| !e.is_empty()) {
-                    this.remote_error = Some(e);
+                    this.remote_error = Some(report_error(e));
                 }
                 if this.tab(pane).current_dir == dir {
                     this.refresh_pane(pane, cx);
@@ -12626,7 +12649,7 @@ impl Shuffle {
                         if pane < this.panes.len() && tab_ix < this.panes[pane].tabs.len() {
                             this.close_tab(pane, tab_ix, cx);
                         }
-                        this.remote_error = Some(format!("{}: {e}", server.name));
+                        this.remote_error = Some(report_error(format!("{}: {e}", server.name)));
                         this.edit_server(&server, cx);
                         cx.notify();
                     }
@@ -18128,21 +18151,6 @@ fn dir_name_color(t: &Theme) -> u32 {
         t.text
     }
 }
-
-/// Folder tints offered in Settings, in the spirit of Finder's tag colours
-/// (graphite, the rainbow, and a neutral grey).
-const FOLDER_COLORS: &[(&str, u32)] = &[
-    ("Graphite", 0x8e8e93),
-    ("Grey", 0xa8a8a8),
-    ("Blue", 0x3b82f6),
-    ("Teal", 0x14b8a6),
-    ("Green", 0x34c759),
-    ("Yellow", 0xf5c542),
-    ("Orange", 0xf59e0b),
-    ("Red", 0xef4444),
-    ("Pink", 0xec4899),
-    ("Purple", 0xa855f7),
-];
 
 thread_local! {
     /// Folder artwork recoloured for a tint, keyed by colour.
@@ -24654,7 +24662,11 @@ fn listed_name(name: &std::ffi::OsStr) -> bool {
 fn read_entries(dir: &Path) -> Vec<Entry> {
     let names: Vec<OsString> = match fs::read_dir(dir) {
         Ok(rd) => rd.flatten().map(|e| e.file_name()).filter(|n| listed_name(n)).take(LISTING_CAP).collect(),
-        Err(_) => Vec::new(),
+        Err(e) => {
+            // An unreadable folder used to look like an empty one: say why.
+            log_error(format!("listing {}: {e}", dir.display()));
+            Vec::new()
+        }
     };
     let mut entries: Vec<Entry> = names
         .par_iter()
@@ -26707,6 +26719,222 @@ fn path_label(p: &Path) -> String {
 
 // ----- persisted state -------------------------------------------------------
 
+// ----- logging ---------------------------------------------------------------
+//
+// Shuffle keeps its log **in memory** and only touches the disk when something
+// actually went wrong: an error line, a panic, or a manual export. Nothing is
+// written per frame or per file operation, so a forgotten window cannot keep
+// writing to the SSD.
+//
+//   ~/Library/Logs/Shuffle/shuffle.log   errors, rotated at 256 KB (.1 kept)
+//   ~/Library/Logs/Shuffle/crash-*.log   panic dumps, last 5 kept
+//   ~/Library/Logs/Shuffle/export-*.txt  written only when asked
+//
+// `SHUFFLE_LOG_DIR` relocates the folder (tests), `SHUFFLE_LOG_STDERR=1` also
+// mirrors lines to stderr while developing.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Level::Info => "I",
+            Level::Warn => "W",
+            Level::Error => "E",
+        }
+    }
+}
+
+struct LogEntry {
+    at: chrono::DateTime<chrono::Local>,
+    level: Level,
+    text: String,
+}
+
+/// Lines kept in memory. At ~120 bytes each that is well under 100 KB, and it is
+/// never written unless an error, a panic or an export asks for it.
+const LOG_RING_MAX: usize = 512;
+/// Size at which the on-disk log rotates (one previous file is kept).
+const LOG_FILE_MAX: u64 = 256 * 1024;
+/// Panic reports kept on disk.
+const CRASH_KEEP: usize = 5;
+
+static LOG_RING: std::sync::Mutex<Vec<std::sync::Arc<LogEntry>>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the logs live (`SHUFFLE_LOG_DIR` wins, for tests and isolated runs).
+fn log_dir() -> PathBuf {
+    std::env::var_os("SHUFFLE_LOG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join("Library/Logs/Shuffle"))
+}
+
+/// Record one line in the in-memory ring; errors also reach the log file.
+fn log_line(level: Level, text: impl Into<String>) {
+    let entry = std::sync::Arc::new(LogEntry {
+        at: chrono::Local::now(),
+        level,
+        text: text.into(),
+    });
+    if log_stderr() {
+        eprintln!("[{}] {}", entry.level.tag(), entry.text);
+    }
+    let snapshot = {
+        let mut ring = LOG_RING.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() == LOG_RING_MAX {
+            ring.remove(0);
+        }
+        ring.push(entry.clone());
+        if level == Level::Error {
+            Some(ring.clone())
+        } else {
+            None
+        }
+    };
+    // Only errors touch the disk, and only with the lines around them.
+    if let Some(ring) = snapshot {
+        let _ = append_log_file(&log_dir(), &ring, LOG_FILE_MAX);
+    }
+}
+
+fn log_info(text: impl Into<String>) {
+    log_line(Level::Info, text);
+}
+
+fn log_warn(text: impl Into<String>) {
+    log_line(Level::Warn, text);
+}
+
+fn log_error(text: impl Into<String>) {
+    log_line(Level::Error, text);
+}
+
+/// Log a failure and hand its message back, so a call site can keep showing it:
+/// `self.remote_error = Some(report_error(e));`
+fn report_error(text: impl Into<String>) -> String {
+    let text = text.into();
+    log_error(text.clone());
+    text
+}
+
+fn log_stderr() -> bool {
+    std::env::var_os("SHUFFLE_LOG_STDERR").is_some()
+}
+
+fn format_entry(e: &LogEntry) -> String {
+    format!("{} {} {}\n", e.at.format("%Y-%m-%d %H:%M:%S%.3f"), e.level.tag(), e.text)
+}
+
+/// Append the ring (ending with the error that triggered it) to `shuffle.log`,
+/// rotating to `shuffle.log.1` once the file would pass `max_bytes`.
+fn append_log_file(dir: &Path, ring: &[std::sync::Arc<LogEntry>], max_bytes: u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("shuffle.log");
+    let body: String = ring.iter().map(|e| format_entry(e)).collect();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() + body.len() as u64 > max_bytes {
+            let _ = std::fs::rename(&path, dir.join("shuffle.log.1"));
+        }
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(body.as_bytes())
+}
+
+/// Panics land here: the ring plus a backtrace, in a dated file, keeping the
+/// last few reports. Without this a crash launched from Finder left nothing.
+fn write_crash_report(info: &std::panic::PanicHookInfo<'_>) -> Option<PathBuf> {
+    let dir = log_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let name = format!("crash-{}.log", chrono::Local::now().format("%Y-%m-%d-%H%M%S"));
+    let path = dir.join(name);
+    let mut body = String::new();
+    body.push_str(&format!("Shuffle {} panic\n", env!("CARGO_PKG_VERSION")));
+    body.push_str(&format!("when: {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+    if let Some(loc) = info.location() {
+        body.push_str(&format!("at:   {}:{}:{}\n", loc.file(), loc.line(), loc.column()));
+    }
+    let payload = info.payload();
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+        .unwrap_or("(non-string panic)");
+    body.push_str(&format!("what: {msg}\n\n"));
+    body.push_str("--- recent log ---\n");
+    let ring = LOG_RING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for e in ring.iter() {
+        body.push_str(&format_entry(e));
+    }
+    body.push_str("\n--- backtrace ---\n");
+    body.push_str(&format!("{}\n", std::backtrace::Backtrace::force_capture()));
+    std::fs::write(&path, body).ok()?;
+    prune_crashes(&dir, CRASH_KEEP);
+    Some(path)
+}
+
+/// Keep only the `keep` newest crash reports.
+fn prune_crashes(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut crashes: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("crash-") && n.ends_with(".log"))
+        })
+        .collect();
+    crashes.sort();
+    while crashes.len() > keep {
+        let _ = std::fs::remove_file(crashes.remove(0));
+    }
+}
+
+/// Install the panic hook once, at startup.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        write_crash_report(info);
+        previous(info);
+    }));
+}
+
+/// Write everything logged so far, plus a short environment summary, to a file
+/// the user can attach to a bug report. Only runs when asked.
+fn export_diagnostics() -> Option<PathBuf> {
+    let dir = log_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("export-{}.txt", chrono::Local::now().format("%Y-%m-%d-%H%M%S")));
+    let mut body = String::new();
+    body.push_str(&format!("Shuffle {}\n", env!("CARGO_PKG_VERSION")));
+    body.push_str(&format!("when: {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+    body.push_str(&format!("macOS: {}\n", macos_version()));
+    body.push_str(&format!("arch: {}\n\n", std::env::consts::ARCH));
+    body.push_str("--- log ---\n");
+    let ring = LOG_RING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for e in ring.iter() {
+        body.push_str(&format_entry(e));
+    }
+    std::fs::write(&path, body).ok()?;
+    Some(path)
+}
+
+/// `sw_vers -productVersion`, without pulling in a crate for it.
+fn macos_version() -> String {
+    std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "?".into())
+}
+
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -27157,6 +27385,7 @@ fn load_theme() -> Theme {
                     accent: v[10],
                 };
             }
+            log_warn(format!("theme.txt has {} values instead of 11; using the default", v.len()));
         }
     }
     Theme::default()
@@ -27831,6 +28060,13 @@ fn main() {
         return;
     }
 
+    install_panic_hook();
+    log_info(format!(
+        "Shuffle {} starting (macOS {}, {})",
+        env!("CARGO_PKG_VERSION"),
+        macos_version(),
+        std::env::consts::ARCH
+    ));
     let app = Application::new();
     // Re-open the window when the Dock icon is clicked after the last window was
     // closed (otherwise the app stays running with no way to show it).
@@ -30124,6 +30360,56 @@ mod tests {
         assert_eq!(legacy.folder_color, 0);
         assert_eq!(legacy.icon_label_font, 0);
         assert_eq!(legacy.icon_label_scale, 100);
+    }
+
+    fn log_entry(text: &str) -> std::sync::Arc<LogEntry> {
+        std::sync::Arc::new(LogEntry {
+            at: chrono::Local::now(),
+            level: Level::Error,
+            text: text.to_string(),
+        })
+    }
+
+    #[test]
+    fn log_file_rotates_and_stays_bounded() {
+        let d = scratch("log-rotate");
+        let ring = vec![log_entry(&"x".repeat(80))];
+        for _ in 0..4 {
+            append_log_file(&d, &ring, 200).unwrap();
+        }
+        assert!(d.join("shuffle.log").exists());
+        assert!(d.join("shuffle.log.1").exists(), "the previous log must be rotated");
+        let size = fs::metadata(d.join("shuffle.log")).unwrap().len();
+        assert!(size <= 320, "the current log grew past its cap: {size}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn crash_reports_keep_only_the_newest_few() {
+        let d = scratch("crash-prune");
+        fs::create_dir_all(&d).unwrap();
+        for i in 0..8 {
+            fs::write(d.join(format!("crash-2026-01-0{i}.log")), b"x").unwrap();
+        }
+        prune_crashes(&d, 3);
+        let mut left: Vec<String> = fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 3);
+        assert_eq!(left[2], "crash-2026-01-07.log", "the newest report must survive");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn log_lines_carry_a_timestamp_and_a_level() {
+        let line = format_entry(&log_entry("listing /x: permission denied"));
+        assert!(line.starts_with(&chrono::Local::now().format("%Y-%m-%d").to_string()));
+        assert!(line.contains(" E "), "errors are tagged: {line}");
+        assert!(line.ends_with('\n'));
+        assert!(line.contains("listing /x"));
     }
 
     #[test]
