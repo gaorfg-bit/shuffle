@@ -3917,6 +3917,12 @@ fn uniform_top_row(offset_y: f32, content_height: f32, rows: usize) -> usize {
     ((scrolled / row_h).floor() as usize).min(rows - 1)
 }
 
+/// Whether a click should open the entry. One click only selects it; opening
+/// takes a double click, the way Finder behaves for files and folders alike.
+fn opens_on_click(click_count: usize) -> bool {
+    click_count >= 2
+}
+
 /// Entry index of the first file on a uniform list row. `parent_row` says the
 /// list starts with the List view's ".." row, which is a list item but not a
 /// file; `cols` is the grid width (1 outside the Icons view).
@@ -13015,12 +13021,19 @@ impl Shuffle {
             self.toggle_entry(pane, path, cx);
         } else if mods.shift {
             self.range_select(pane, path, cx);
-        } else if is_dir {
-            self.navigate_in(pane, path, cx);
-        } else if ev.click_count() >= 2 {
-            self.open_path(pane, path, false, cx);
         } else {
-            self.select_entry(pane, path, cx);
+            // Finder's rule: the first click selects, the second opens — for
+            // folders as well. (The ".." row is its own "go up" affordance and
+            // still opens on one click.)
+            let open = opens_on_click(ev.click_count());
+            self.select_entry(pane, path.clone(), cx);
+            if open {
+                if is_dir {
+                    self.navigate_in(pane, path, cx);
+                } else {
+                    self.open_path(pane, path, false, cx);
+                }
+            }
         }
     }
 
@@ -30410,6 +30423,15 @@ mod tests {
         assert!(line.contains(" E "), "errors are tagged: {line}");
         assert!(line.ends_with('\n'));
         assert!(line.contains("listing /x"));
+    }
+
+    #[test]
+    fn one_click_selects_and_a_double_click_opens() {
+        // The policy for the list, the grid and the gallery: no single-click
+        // opening, folders included.
+        assert!(!opens_on_click(1));
+        assert!(opens_on_click(2));
+        assert!(opens_on_click(3), "a triple click keeps opening");
     }
 
     #[test]
