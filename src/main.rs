@@ -7844,10 +7844,29 @@ impl Shuffle {
         if folder_size_lookup(&dir).is_some() {
             return;
         }
+        // A folder that just failed (sleeping disk, permissions) waits a bit:
+        // walking it again on every frame would keep the disk busy for nothing.
+        if let Some((at, attempts)) =
+            FOLDER_SIZE_RETRY.get().and_then(|r| r.lock().unwrap().get(&dir).copied())
+        {
+            let next = FOLDER_SIZE_RETRY_DELAYS
+                .get(usize::from(attempts.saturating_sub(1)))
+                .copied()
+                .unwrap_or(FOLDER_SIZE_RETRY_DELAYS[FOLDER_SIZE_RETRY_DELAYS.len() - 1]);
+            if at.elapsed() < next {
+                return;
+            }
+        }
+        // Keep a few walks in flight at most; the repaint that follows each
+        // completed one starts the next folder in the listing.
+        if FOLDER_SIZE_WALKS.load(Ordering::Relaxed) >= FOLDER_SIZE_WALKS_MAX {
+            return;
+        }
         let pending = FOLDER_SIZE_PENDING.get_or_init(|| Mutex::new(HashSet::new()));
         if !pending.lock().unwrap().insert(dir.clone()) {
             return; // already in flight
         }
+        FOLDER_SIZE_WALKS.fetch_add(1, Ordering::Relaxed);
         cx.spawn(async move |this, cx| {
             let d = dir.clone();
             let (mtime, size) = cx
@@ -7855,11 +7874,49 @@ impl Shuffle {
                     // mtime first: a change racing the walk leaves a newer one
                     // on disk, so the next listing invalidates this total.
                     let mtime = fs::metadata(&d).and_then(|m| m.modified()).ok();
-                    (mtime, dir_total_size(&d))
+                    let size = match dir_total_size(&d) {
+                        // A folder that holds something cannot weigh exactly
+                        // nothing: a zero here means the walk was starved (disk
+                        // spinning up), so keep it unknown and retry later.
+                        Some(0) => {
+                            let has_children = fs::read_dir(&d)
+                                .map(|mut it| it.next().is_some())
+                                .unwrap_or(false);
+                            if has_children {
+                                None
+                            } else {
+                                Some(0)
+                            }
+                        }
+                        other => other,
+                    };
+                    FOLDER_SIZE_WALKS.fetch_sub(1, Ordering::Relaxed);
+                    (mtime, size)
                 })
                 .await;
             let _ = this.update(cx, |_, cx| {
-                folder_size_store(dir.clone(), mtime, size);
+                match (mtime, size) {
+                    // Only a total from a fully readable tree is worth caching.
+                    (Some(mtime), Some(size)) => {
+                        folder_size_store(dir.clone(), Some(mtime), size);
+                        if let Some(retry) = FOLDER_SIZE_RETRY.get() {
+                            retry.lock().unwrap().remove(&dir);
+                        }
+                    }
+                    // Unreadable (volume asleep, permissions): keep no value, so
+                    // the cell shows "--" instead of a wrong 0 B, and try again
+                    // after a pause rather than hammering the disk.
+                    _ => {
+                        let mut retry =
+                            FOLDER_SIZE_RETRY.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+                        if retry.len() > 512 {
+                            retry.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+                        }
+                        let attempts = retry.get(&dir).map(|(_, n)| *n).unwrap_or(0) + 1;
+                        retry.insert(dir.clone(), (Instant::now(), attempts));
+                        log_warn(format!("folder size unreadable: {}", dir.display()));
+                    }
+                }
                 FOLDER_SIZE_PENDING
                     .get_or_init(|| Mutex::new(HashSet::new()))
                     .lock()
@@ -8399,6 +8456,16 @@ impl Shuffle {
                     this.close_context_menu(cx);
                     let _ = Command::new("open").arg("-R").arg(&p).spawn();
                 }));
+                if is_dir {
+                    // Ask for a fresh total (a folder on an external disk may
+                    // have been unreadable the first time it was listed).
+                    let p = path.clone();
+                    nodes.push(mi("Recalculate Size", move |this, _, cx| {
+                        this.close_context_menu(cx);
+                        forget_folder_size(&p);
+                        cx.notify();
+                    }));
+                }
                 let p = path.clone();
                 let already = self.bookmarks.iter().any(|b| b == &p);
                 let label = if already { "Remove Bookmark" } else { "Add to Bookmarks" };
@@ -16694,6 +16761,7 @@ impl Shuffle {
                                         true,
                                         0,
                                         None,        // no size for the ".." row
+                                        false,
                                         None,
                                         true,        // ".." has no metadata to load
                                         row_key,
@@ -16793,6 +16861,12 @@ impl Shuffle {
                                     is_dir,
                                     entry_size,
                                     folder_size,
+                                    // "…" covers both "being walked" and "queued
+                                    // behind the walk limit"; "--" means the
+                                    // folder genuinely could not be read.
+                                    is_dir
+                                        && folder_size.is_none()
+                                        && !folder_size_failed(&target),
                                     modified,
                                     entry_loaded,
                                     row_key,
@@ -20388,8 +20462,10 @@ fn file_row(
     name: &str,
     is_dir: bool,
     size: u64,
-    // For folders: the recursively-summed size once computed (else None → "--").
+    // For folders: the recursively-summed size once computed (else None → "--",
+    // or "…" while it is being walked).
     folder_size: Option<u64>,
+    folder_size_pending: bool,
     modified: Option<SystemTime>,
     loaded: bool,
     key: usize,
@@ -20500,9 +20576,11 @@ fn file_row(
                 .child(if !loaded {
                     "--".to_string()
                 } else if is_dir {
-                    // Folder size once summed; sentinel/none → "--".
+                    // Folder size once summed; "…" while the walk runs, "--"
+                    // when it is unknown or over the entry cap.
                     match folder_size {
                         Some(s) if s != u64::MAX => format_size(false, s),
+                        _ if folder_size_pending => "…".to_string(),
                         _ => "--".to_string(),
                     }
                 } else {
@@ -21229,6 +21307,17 @@ impl Entry {
 /// child added/removed) or a watcher event inside it drops the total.
 static FOLDER_SIZE: OnceLock<Mutex<Lru<PathBuf, (Option<SystemTime>, u64)>>> = OnceLock::new();
 static FOLDER_SIZE_PENDING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+/// Folders whose size could not be read (asleep volume, permissions), and when
+/// we last tried. They are retried after a pause instead of caching a wrong 0.
+static FOLDER_SIZE_RETRY: OnceLock<Mutex<HashMap<PathBuf, (Instant, u8)>>> = OnceLock::new();
+/// Pauses before retrying a folder whose size could not be read: a disk that
+/// was asleep on the first try usually answers on the second.
+const FOLDER_SIZE_RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(30)];
+/// How many folder walks run at once. A listing with thirty subfolders used to
+/// start thirty jwalk traversals side by side, which hammers an external disk.
+static FOLDER_SIZE_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const FOLDER_SIZE_WALKS_MAX: usize = 3;
 /// Stop summing a folder past this many entries (bounds cost on huge trees like
 /// `/` or a home with node_modules); such folders show "--".
 const FOLDER_SIZE_CAP: usize = 400_000;
@@ -21241,6 +21330,24 @@ fn folder_sizes() -> std::sync::MutexGuard<'static, Lru<PathBuf, (Option<SystemT
 
 fn folder_size_lookup(path: &Path) -> Option<u64> {
     folder_sizes().get(path).map(|(_, size)| *size)
+}
+
+/// Whether this folder's size has definitively failed (the cell shows "--").
+/// While retries remain the cell shows "…" instead: the first walk of a folder
+/// on a sleeping disk fails for reasons the next one doesn't.
+fn folder_size_failed(path: &Path) -> bool {
+    FOLDER_SIZE_RETRY
+        .get()
+        .and_then(|r| r.lock().unwrap().get(path).copied())
+        .is_some_and(|(_, attempts)| usize::from(attempts) >= FOLDER_SIZE_RETRY_DELAYS.len())
+}
+
+/// Forget a folder's cached total so the next paint walks it again.
+fn forget_folder_size(path: &Path) {
+    folder_sizes().remove(path);
+    if let Some(retry) = FOLDER_SIZE_RETRY.get() {
+        retry.lock().unwrap().remove(path);
+    }
 }
 
 fn folder_size_store(dir: PathBuf, mtime: Option<SystemTime>, size: u64) {
@@ -21312,8 +21419,13 @@ fn validate_listing_caches(dir: &Path, entries: &[Entry]) {
     }
     let by_name: HashMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
     let mut sizes = folder_sizes();
-    for (p, name, mtime) in stale_sizes {
-        if by_name.get(name.as_str()).map(|e| e.modified) != Some(mtime) {
+    for (p, name, cached) in stale_sizes {
+        let listing = by_name.get(name.as_str()).and_then(|e| e.modified);
+        // Keep only a total whose mtime still matches. An entry with no mtime
+        // (left over from an unreadable walk) is never trusted; a listing that
+        // has not loaded its metadata yet can't judge, so it leaves it alone.
+        let keep = folder_size_still_valid(cached, listing);
+        if !keep {
             sizes.remove(&p);
         }
     }
@@ -21322,6 +21434,20 @@ fn validate_listing_caches(dir: &Path, entries: &[Entry]) {
         if by_name.get(name.as_str()).map(|e| e.fingerprint()) != fp {
             info_cache_forget(&p);
         }
+    }
+}
+
+/// Whether a cached folder total can survive a re-listing: only when both
+/// mtimes are known and equal. A listing that has not loaded its metadata yet
+/// leaves the total alone; an entry without a real mtime is never trusted.
+fn folder_size_still_valid(
+    cached: Option<SystemTime>,
+    listing: Option<SystemTime>,
+) -> bool {
+    match (cached, listing) {
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) => true,
+        (None, _) => false,
     }
 }
 
@@ -21339,14 +21465,28 @@ fn invalidate_path_caches(path: &Path) {
 }
 
 /// Total bytes of all files under `dir` (jwalk, parallel, symlinks not
-/// followed). Returns `u64::MAX` if the tree exceeds [`FOLDER_SIZE_CAP`].
-fn dir_total_size(dir: &Path) -> u64 {
+/// followed). `Some(u64::MAX)` means the tree passed [`FOLDER_SIZE_CAP`];
+/// `None` means the tree could not be read (asleep volume, permissions) and the
+/// folder has **no known size** — the difference matters: an empty folder and an
+/// unreadable one used to look the same, and a sleeping disk made every folder
+/// report 0 B.
+fn dir_total_size(dir: &Path) -> Option<u64> {
+    dir_total_size_capped(dir, FOLDER_SIZE_CAP)
+}
+
+/// [`dir_total_size`] with an explicit entry ceiling (tests use a small one).
+fn dir_total_size_capped(dir: &Path, cap: usize) -> Option<u64> {
+    // The folder itself must be readable: that is what tells "empty" apart from
+    // "the disk is asleep" or "no permission". Inside the tree, an entry that
+    // vanished mid-walk (a build writing files) is skipped rather than turning
+    // the whole total into a failure.
+    fs::read_dir(dir).ok()?;
     let mut total: u64 = 0;
     let mut count: usize = 0;
     for entry in jwalk::WalkDir::new(dir).skip_hidden(false) {
         count += 1;
-        if count > FOLDER_SIZE_CAP {
-            return u64::MAX;
+        if count > cap {
+            return Some(u64::MAX);
         }
         if let Ok(e) = entry {
             if let Ok(m) = e.metadata() {
@@ -21356,7 +21496,7 @@ fn dir_total_size(dir: &Path) -> u64 {
             }
         }
     }
-    total
+    Some(total)
 }
 
 /// `stat` results for sidebar rows (bookmarks, group members, favorites),
@@ -30381,6 +30521,40 @@ mod tests {
             level: Level::Error,
             text: text.to_string(),
         })
+    }
+
+    #[test]
+    fn folder_size_is_unknown_when_the_tree_cannot_be_read() {
+        // An empty folder is 0; a folder we cannot read is *unknown* — they used
+        // to be the same value, which is how a sleeping disk showed "0 B".
+        let d = scratch("folder-size-unknown");
+        assert_eq!(dir_total_size(&d), Some(0));
+        let missing = d.join("does-not-exist");
+        assert_eq!(dir_total_size(&missing), None, "a missing folder has no size");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn folder_size_sums_the_tree_and_stops_at_the_cap() {
+        let d = scratch("folder-size-sum");
+        fs::write(d.join("a.bin"), vec![0u8; 100]).unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::write(d.join("sub/b.bin"), vec![0u8; 50]).unwrap();
+        assert_eq!(dir_total_size(&d), Some(150));
+        // Two entries (root + a.bin…) already pass a cap of 1.
+        assert_eq!(dir_total_size_capped(&d, 1), Some(u64::MAX));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cached_folder_sizes_are_only_kept_when_their_mtime_still_matches() {
+        let a = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let b = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
+        assert!(folder_size_still_valid(Some(a), Some(a)));
+        assert!(!folder_size_still_valid(Some(a), Some(b)), "a changed folder is re-summed");
+        assert!(folder_size_still_valid(Some(a), None), "a listing not loaded yet can't judge");
+        assert!(!folder_size_still_valid(None, Some(a)), "no mtime: never trusted");
+        assert!(!folder_size_still_valid(None, None));
     }
 
     #[test]
