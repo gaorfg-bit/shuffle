@@ -407,6 +407,12 @@ struct Prefs {
     thumbs_covers: bool,
     /// Also generate poster frames for video files.
     thumbs_video: bool,
+    /// Require a double-click to open a folder in the list/icon views (a single
+    /// click only selects it), like Finder. Off by default: a click opens.
+    double_click_folders: bool,
+    /// "Group by Kind" in the List view (sections per kind). Global: applies to
+    /// every tab and pane, and survives restarts.
+    group_by_kind: bool,
 }
 
 impl Default for Prefs {
@@ -443,6 +449,10 @@ impl Default for Prefs {
             thumbs: false,
             thumbs_covers: true,
             thumbs_video: true,
+            // Shuffle here ships with Finder's rule: one click selects, a
+            // double click opens (their option can turn it back off).
+            double_click_folders: true,
+            group_by_kind: false,
         }
     }
 }
@@ -482,6 +492,8 @@ thread_local! {
         thumbs: false,
         thumbs_covers: true,
         thumbs_video: true,
+        double_click_folders: true,
+        group_by_kind: false,
     }) };
 }
 
@@ -920,6 +932,7 @@ enum KeyAction {
     CopyPath,
     Duplicate,
     MakeAlias,
+    MakeSymlink,
     Compress,
     MoveToTrash,
     RevealInFinder,
@@ -983,6 +996,7 @@ impl KeyAction {
         KeyAction::CopyPath,
         KeyAction::Duplicate,
         KeyAction::MakeAlias,
+        KeyAction::MakeSymlink,
         KeyAction::Compress,
         KeyAction::MoveToTrash,
         KeyAction::RevealInFinder,
@@ -1063,6 +1077,7 @@ impl KeyAction {
             KeyAction::CopyPath => "copy_path",
             KeyAction::Duplicate => "duplicate",
             KeyAction::MakeAlias => "make_alias",
+            KeyAction::MakeSymlink => "make_symlink",
             KeyAction::Compress => "compress",
             KeyAction::MoveToTrash => "move_to_trash",
             KeyAction::RevealInFinder => "reveal_in_finder",
@@ -1112,6 +1127,16 @@ impl KeyAction {
         }
     }
 
+    /// A fixed (non-rebindable) key that also runs this action, shown under its
+    /// label in Settings so it isn't a hidden default.
+    fn builtin_hint(self) -> Option<&'static str> {
+        match self {
+            KeyAction::MoveToTrash => Some("Also ⌦ (forward delete, fn⌫)"),
+            KeyAction::GoParent => Some("Also ⌫"),
+            _ => None,
+        }
+    }
+
     /// Human label shown in Settings.
     fn label(self) -> &'static str {
         match self {
@@ -1126,6 +1151,7 @@ impl KeyAction {
             KeyAction::CopyPath => "Copy path",
             KeyAction::Duplicate => "Duplicate",
             KeyAction::MakeAlias => "Make alias",
+            KeyAction::MakeSymlink => "Make symlink (in the other pane when split)",
             KeyAction::Compress => "Compress",
             KeyAction::MoveToTrash => "Move to Trash",
             KeyAction::RevealInFinder => "Reveal in Finder",
@@ -1688,9 +1714,12 @@ impl Settings {
         };
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
+        let m = &ks.modifiers;
+        let bare = !(m.platform || m.control || m.alt || m.shift || m.function);
         match key {
-            "escape" => {}
-            "backspace" | "delete" => {
+            "escape" if bare => {}
+            // A bare ⌫ clears; with modifiers (⇧⌫, ⌥⌘⌫…) it is recorded.
+            "backspace" if bare => {
                 let mut km = keymap();
                 km.set(action, None);
                 apply_keymap(km, cx);
@@ -2134,6 +2163,19 @@ impl Settings {
                     )
                     .into_any_element(),
                     toggle_row(
+                        "tg-double-click-folders",
+                        "Double-click to open folders",
+                        "A single click only selects a folder; double-click opens it, like Finder. Turn it off to open folders with a single click.",
+                        p.double_click_folders,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.double_click_folders = !np.double_click_folders;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row(
                         "tg-filter-button",
                         "Filter button",
                         "Show the always-on \u{201c}Filter\u{201d} button in the bottom-right corner. Pressing / still opens the filter either way.",
@@ -2513,6 +2555,7 @@ impl Settings {
                             .flex_col()
                             .min_w_0()
                             .child(div().text_color(rgb(t.text)).child(action.label()))
+                            .children(action.builtin_hint().map(|h| div().text_xs().text_color(rgb(t.text_dim)).child(h)))
                             .children(note.map(|n| div().text_xs().text_color(rgb(RENAME_ERR_COLOR)).child(n))),
                     )
                     .child(
@@ -4345,6 +4388,8 @@ enum SidebarTarget {
     Tab(usize, usize),
     /// The nav/path bar of a pane → New Tab / Copy Path / Open in Terminal.
     NavBar(usize),
+    /// A mounted volume (USB drive, disk image, network share) → Open / Eject.
+    Volume(PathBuf),
 }
 
 /// One row in the command palette: a title, a gray subtitle (full path), and
@@ -4415,6 +4460,142 @@ impl SortKey {
     }
 }
 
+
+/// One display row of a grouped List view.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RowRef {
+    /// Section header number `k` (index into `Tab::group_marks`).
+    Header(usize),
+    /// Blank row separating two sections (rows are all one height, so extra
+    /// spacing is a whole empty row).
+    Spacer,
+    /// A file/folder row: index into `Tab::entries`.
+    Entry(usize),
+}
+
+impl Tab {
+    /// Sort `entries` by this tab's criterion, then (if grouping is on) stable-
+    /// group them by kind and rebuild the section boundaries.
+    fn resort(&mut self) {
+        let (key, asc) = (self.sort_key, self.sort_asc);
+        sort_entries(&mut self.entries, key, asc);
+        if prefs().group_by_kind {
+            let reverse = key == SortKey::Kind && !asc;
+            self.group_marks = group_entries_by_kind(&mut self.entries, reverse);
+        } else {
+            self.group_marks.clear();
+        }
+    }
+
+    /// Whether the List view currently shows section headers.
+    fn grouped(&self) -> bool {
+        prefs().group_by_kind
+            && self.view == ViewMode::List
+            && self.find_query.is_none()
+            && self.group_marks.last().is_some_and(|m| m.0 + m.2 == self.entries.len())
+    }
+
+    /// Layout: group `k` is [spacer (k>0)] [header] [entries...], so its header
+    /// sits at row `start_k + 2k` and its entries follow at `ix + 2k + 1`.
+    fn rows_len(&self) -> usize {
+        if self.grouped() {
+            self.entries.len() + 2 * self.group_marks.len() - 1
+        } else {
+            self.entries.len()
+        }
+    }
+
+    /// Display row (excluding ".." row) of entry index `ix`.
+    fn entry_row(&self, ix: usize) -> usize {
+        if !self.grouped() {
+            return ix;
+        }
+        let k = self.group_marks.iter().take_while(|m| m.0 <= ix).count().saturating_sub(1);
+        ix + 2 * k + 1
+    }
+
+    /// What lives at display `row` (excluding ".." row), or `None` past the end.
+    fn row_ref(&self, row: usize) -> Option<RowRef> {
+        if !self.grouped() {
+            return (row < self.entries.len()).then_some(RowRef::Entry(row));
+        }
+        for (k, m) in self.group_marks.iter().enumerate() {
+            let header = m.0 + 2 * k;
+            let block_start = header - usize::from(k > 0);
+            if row < block_start {
+                return Some(RowRef::Entry(row - (2 * k - 1)));
+            }
+            if k > 0 && row == header - 1 {
+                return Some(RowRef::Spacer);
+            }
+            if row == header {
+                return Some(RowRef::Header(k));
+            }
+        }
+        let g = self.group_marks.len();
+        let ix = row.checked_sub(2 * g - 1)?;
+        (ix < self.entries.len()).then_some(RowRef::Entry(ix))
+    }
+}
+
+/// Broad category for "Group by Kind": (display rank, name). Related formats
+/// share a section (all images, the Office suite…); PDF stays its own.
+fn kind_category(name: &str, is_dir: bool) -> (u8, &'static str) {
+    if is_dir {
+        return (0, "Folders");
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase());
+    match ext.as_deref() {
+        Some("jpg" | "jpeg" | "png" | "gif" | "bmp" | "tiff" | "tif" | "heic" | "heif" | "webp" | "svg" | "ico") => {
+            (1, "Images")
+        }
+        Some("mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "wmv" | "flv") => (2, "Videos"),
+        Some("mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "aiff" | "wma" | "opus") => (3, "Audio"),
+        Some(
+            "doc" | "docx" | "xls" | "xlsx" | "xlsm" | "xlsb" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+            | "pages" | "numbers" | "key",
+        ) => (4, "Office"),
+        Some("pdf") => (5, "PDF"),
+        Some(
+            "txt" | "md" | "rtf" | "log" | "csv" | "tsv" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c"
+            | "cpp" | "h" | "hpp" | "go" | "java" | "rb" | "swift" | "zig" | "sh" | "json" | "toml" | "yaml"
+            | "yml" | "html" | "css",
+        ) => (6, "Text & Code"),
+        Some("zip" | "tar" | "gz" | "7z" | "rar" | "bz2" | "xz") => (7, "Archives"),
+        Some("app" | "dmg" | "pkg") => (8, "Apps & Installers"),
+        _ => (9, "Other"),
+    }
+}
+
+/// Stable-group `entries` by broad category (already sorted by the user's
+/// criterion) and return the section boundaries. Sections follow a fixed order
+/// (reversed when sorting by Kind descending); order inside a section is kept.
+fn group_entries_by_kind(entries: &mut [Entry], reverse: bool) -> Vec<(usize, String, usize)> {
+    use std::cmp::Reverse;
+    if reverse {
+        entries.sort_by_cached_key(|e| Reverse(kind_category(&e.name, e.is_dir).0));
+    } else {
+        entries.sort_by_cached_key(|e| kind_category(&e.name, e.is_dir).0);
+    }
+    let mut marks: Vec<(usize, String, usize)> = Vec::new();
+    let mut last_rank = None;
+    for (i, e) in entries.iter().enumerate() {
+        let (rank, label) = kind_category(&e.name, e.is_dir);
+        if last_rank == Some(rank) {
+            if let Some(m) = marks.last_mut() {
+                m.2 += 1;
+            }
+        } else {
+            marks.push((i, label.to_string(), 1));
+            last_rank = Some(rank);
+        }
+    }
+    marks
+}
+
 /// How items are displayed in a pane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ViewMode {
@@ -4480,6 +4661,9 @@ struct Tab {
     /// Sort criterion and direction for this tab's listing.
     sort_key: SortKey,
     sort_asc: bool,
+    /// Section boundaries over `entries` (first entry index, kind label,
+    /// count), rebuilt by `sort_tab`. Empty unless grouping is on.
+    group_marks: Vec<(usize, String, usize)>,
     /// How items are displayed.
     view: ViewMode,
     /// Icons view size (1..=3, an index into `ICON_ZOOMS`). Remembered per tab
@@ -4548,6 +4732,7 @@ impl Tab {
             anchor: None,
             sort_key: SortKey::None,
             sort_asc: true,
+            group_marks: Vec::new(),
             view: ViewMode::List,
             zoom: ZOOM_ICONS_DEFAULT,
             col_chain: Vec::new(),
@@ -5009,6 +5194,31 @@ impl Shuffle {
             while let Some(batch) = fs_rx.next().await {
                 if this.update(cx, |this, cx| this.apply_fs_batch(batch, cx)).is_err() {
                     break;
+                }
+            }
+        })
+        .detach();
+        // Drives being plugged in / ejected (here or in Finder): redraw the
+        // sidebar when the set of /Volumes entries changes, so a new USB stick
+        // shows up without waiting for some unrelated repaint.
+        cx.spawn(async move |this, cx| {
+            let names = || -> Vec<std::ffi::OsString> {
+                let mut v: Vec<_> = fs::read_dir("/Volumes")
+                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+                    .unwrap_or_default();
+                v.sort();
+                v
+            };
+            let mut last = names();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                let now = names();
+                if now != last {
+                    last = now;
+                    cx.background_spawn(async { rescan_sidebar_now() }).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
                 }
             }
         })
@@ -5851,8 +6061,20 @@ impl Shuffle {
 
     /// Re-apply this tab's sort criterion to its entries.
     fn sort_tab(&mut self, pane: usize) {
-        let (key, asc) = (self.tab(pane).sort_key, self.tab(pane).sort_asc);
-        sort_entries(&mut self.tab_mut(pane).entries, key, asc);
+        self.tab_mut(pane).resort();
+    }
+
+    /// Flip the global "Group by Kind" preference and re-sort every tab.
+    fn toggle_group_by_kind(&mut self, cx: &mut Context<Self>) {
+        let mut np = prefs();
+        np.group_by_kind = !np.group_by_kind;
+        apply_prefs(np, cx);
+        for pane in self.panes.iter_mut() {
+            for tab in pane.tabs.iter_mut() {
+                tab.resort();
+            }
+        }
+        cx.notify();
     }
 
     /// Set the sort criterion (clicking the same column toggles direction).
@@ -6089,7 +6311,7 @@ impl Shuffle {
             };
             let item = match view {
                 ViewMode::Icons => ix / self.icon_cols(pane),
-                _ => ix + off,
+                _ => self.tab(pane).entry_row(ix) + off,
             };
             self.tab(pane).scroll_handle.scroll_to_item(item, ScrollStrategy::Center);
             self.mark_scrolled(pane, cx);
@@ -7673,6 +7895,51 @@ impl Shuffle {
         self.refresh_pane(pane, cx);
     }
 
+    /// Where "Make Symlink" puts links made from `pane`: the other pane's
+    /// folder in split view (Double Commander-style), else None (beside the
+    /// originals).
+    fn symlink_dest(&self, pane: usize) -> Option<PathBuf> {
+        if self.panes.len() < 2 {
+            return None;
+        }
+        let other = 1 - pane.min(1);
+        let tab = self.tab(other);
+        (tab.remote.is_none() && !tab.settings).then(|| tab.current_dir.clone())
+    }
+
+    /// Create a symbolic link to each of `targets`: in the other pane's folder
+    /// when split (keeping the name), otherwise beside the original as
+    /// "name symlink". Undo removes the links.
+    fn make_symlinks(&mut self, pane: usize, targets: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if targets.is_empty() || self.tab(pane).remote.is_some() {
+            return;
+        }
+        let dest = self.symlink_dest(pane);
+        let mut made = Vec::new();
+        let mut failed = None;
+        for t in &targets {
+            let (Some(parent), Some(name)) = (t.parent(), t.file_name()) else { continue };
+            let name = name.to_string_lossy();
+            let link = match &dest {
+                Some(d) if d.as_path() != parent => unique_child(d, &name),
+                _ => unique_child(parent, &format!("{name} symlink")),
+            };
+            match std::os::unix::fs::symlink(t, &link) {
+                Ok(()) => made.push(link),
+                Err(e) => failed = Some(format!("Couldn't create a symlink to “{name}”: {e}")),
+            }
+        }
+        if !made.is_empty() {
+            self.push_undo(UndoOp::Created(made));
+        }
+        if let Some(msg) = failed {
+            self.set_notice(msg, cx);
+        }
+        for p in 0..self.panes.len() {
+            self.refresh_pane(p, cx);
+        }
+    }
+
     /// Compress a file/folder into a `.zip` beside it (Finder uses `ditto`).
     /// Zip a file/folder beside itself, off-thread so a big folder can't
     /// freeze the UI while `ditto` runs.
@@ -8400,6 +8667,19 @@ impl Shuffle {
                     this.make_alias(pane, p.clone(), cx);
                 }));
             }
+            if self.tab(pane).remote.is_none() {
+                let ts = targets.clone();
+                let label = match (self.symlink_dest(pane).is_some(), many) {
+                    (true, false) => "Make Symlink in Other Pane".to_string(),
+                    (true, true) => format!("Make {n} Symlinks in Other Pane"),
+                    (false, false) => "Make Symlink".to_string(),
+                    (false, true) => format!("Make {n} Symlinks"),
+                };
+                nodes.push(mi(label, move |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.make_symlinks(pane, ts.clone(), cx);
+                }));
+            }
             {
                 let ts = targets.clone();
                 let label = if many { format!("Compress {n} Items") } else { "Compress".to_string() };
@@ -9015,6 +9295,37 @@ impl Shuffle {
                     .into_any_element(),
             );
         }
+
+        // Separator + "Group by Kind" toggle (sections in the List view).
+        let grouped = prefs().group_by_kind;
+        items.push(div().mx_2().my_1().h(px(1.0)).bg(rgb(t.border)).into_any_element());
+        items.push(
+            div()
+                .id("sortopt-group")
+                .flex()
+                .items_center()
+                .gap_2()
+                .mx_1()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(rgb(t.text))
+                .hover(|s| s.bg(rgb(t.selected)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(12.0))
+                        .text_color(rgb(t.accent))
+                        .child(if grouped { "✓" } else { " " }),
+                )
+                .child("Group by Kind")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.sort_menu = None;
+                    this.toggle_group_by_kind(cx);
+                }))
+                .into_any_element(),
+        );
 
         div()
             .absolute()
@@ -9852,6 +10163,24 @@ impl Shuffle {
                     .into_any_element(),
                 );
             }
+            SidebarTarget::Volume(p) => {
+                let open = p.clone();
+                items.push(
+                    ctx_item("Open", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.close_sidebar_menu(cx);
+                        this.navigate_to(open.clone(), cx);
+                    }))
+                    .into_any_element(),
+                );
+                items.push(ctx_separator().into_any_element());
+                items.push(
+                    ctx_item("Eject", cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.close_sidebar_menu(cx);
+                        this.eject_volume(p.clone(), cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
             SidebarTarget::Sftp(server) => {
                 let s = server.clone();
                 items.push(
@@ -10661,7 +10990,7 @@ impl Shuffle {
         );
         let item = match self.tab(pane).view {
             ViewMode::Icons => ni / self.icon_cols(pane),
-            _ => ni + offset,
+            _ => self.tab(pane).entry_row(ni) + offset,
         };
         self.tab(pane).scroll_handle.scroll_to_item(item, ScrollStrategy::Center);
         self.mark_scrolled(pane, cx);
@@ -10918,6 +11247,10 @@ impl Shuffle {
                 if let Some(p) = anchor {
                     self.make_alias(pane, p, cx);
                 }
+            }
+            KeyAction::MakeSymlink => {
+                let targets = self.action_targets(pane);
+                self.make_symlinks(pane, targets, cx);
             }
             KeyAction::Compress => {
                 if let Some(p) = anchor {
@@ -13089,10 +13422,9 @@ impl Shuffle {
         } else if mods.shift {
             self.range_select(pane, path, cx);
         } else {
-            // Finder's rule: the first click selects, the second opens — for
-            // folders as well. (The ".." row is its own "go up" affordance and
-            // still opens on one click.)
-            let open = opens_on_click(ev.click_count());
+            // One click selects, a double click opens - folders too. The
+            // "single click opens folders" option restores the old behaviour.
+            let open = opens_on_click(ev.click_count()) || (is_dir && !prefs().double_click_folders);
             self.select_entry(pane, path.clone(), cx);
             if open {
                 if is_dir {
@@ -13265,6 +13597,7 @@ impl Shuffle {
         let has_parent =
             self.tab(pane).find_query.is_none() && prefs().show_parent && self.tab(pane).current_dir.parent().is_some();
         let off = i64::from(has_parent);
+        let grouped = self.tab(pane).grouped();
         // Only touch the covered rows — cloning every path in the directory per
         // mouse-move made marquee drags crawl in large folders.
         let mut sel = HashSet::new();
@@ -13274,7 +13607,7 @@ impl Shuffle {
             let len = if find {
                 tab.find_results.len()
             } else {
-                tab.entries.len()
+                tab.rows_len()
             };
             for i in i0..=i1 {
                 let di = i - off;
@@ -13285,7 +13618,16 @@ impl Shuffle {
                 if di >= len {
                     break;
                 }
-                let ix = if find { tab.find_results[di] } else { di };
+                let ix = if find {
+                    tab.find_results[di]
+                } else if grouped {
+                    match tab.row_ref(di) {
+                        Some(RowRef::Entry(e)) => e,
+                        _ => continue, // section header: not selectable
+                    }
+                } else {
+                    di
+                };
                 sel.insert(tab.current_dir.join(&tab.entries[ix].name));
             }
         }
@@ -13375,7 +13717,7 @@ impl Shuffle {
             let count = if find_active {
                 tab.find_results.len()
             } else {
-                tab.entries.len() + usize::from(has_parent)
+                tab.rows_len() + usize::from(has_parent)
             };
             if row >= count {
                 return Some((pane, None));
@@ -13391,12 +13733,14 @@ impl Shuffle {
             let is_folder = if has_parent && row == 0 {
                 true
             } else {
-                let ix = if find_active {
-                    tab.find_results[row]
+                if find_active {
+                    tab.entries.get(tab.find_results[row]).is_some_and(|e| e.is_dir)
                 } else {
-                    row - usize::from(has_parent)
-                };
-                tab.entries.get(ix).is_some_and(|e| e.is_dir)
+                    match tab.row_ref(row - usize::from(has_parent)) {
+                        Some(RowRef::Entry(ix)) => tab.entries.get(ix).is_some_and(|e| e.is_dir),
+                        _ => false,
+                    }
+                }
             };
             return Some((pane, is_folder.then_some(row)));
         }
@@ -13598,7 +13942,7 @@ impl Shuffle {
         );
         let item = match view {
             ViewMode::Icons => ni as usize / self.icon_cols(pane),
-            _ => ni as usize + offset,
+            _ => self.tab(pane).entry_row(ni as usize) + offset,
         };
         self.tab(pane).scroll_handle.scroll_to_item(item, ScrollStrategy::Center);
         // Keyboard scrolling shows the overlay scrollbar too.
@@ -15127,6 +15471,41 @@ impl Shuffle {
         }
     }
 
+    /// Eject the volume at `vol` off the main thread. Panes showing a folder on
+    /// it move to the home folder first, so Shuffle itself doesn't hold it busy.
+    fn eject_volume(&mut self, vol: PathBuf, cx: &mut Context<Self>) {
+        let name = path_label(&vol);
+        let keep_active = self.active_pane;
+        for pane in 0..self.panes.len() {
+            let t = self.tab(pane);
+            if t.remote.is_none() && t.current_dir.starts_with(&vol) {
+                self.navigate_in(pane, home_dir(), cx);
+            }
+        }
+        self.active_pane = keep_active;
+        clear_column_cache();
+        self.set_notice_sticky(format!("Ejecting \u{201c}{name}\u{201d}\u{2026}"), cx);
+        cx.spawn(async move |this, cx| {
+            let target = vol.clone();
+            // Rescan the sidebar now rather than on the next 2 s refresh.
+            let res = cx
+                .background_spawn(async move {
+                    let r = eject_mount(&target);
+                    rescan_sidebar_now();
+                    r
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => this.set_notice(format!("Ejected \u{201c}{name}\u{201d}"), cx),
+                    Err(e) => this.set_notice(format!("Couldn\u{2019}t eject \u{201c}{name}\u{201d}: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_sidebar_menu(&mut self, x: f32, y: f32, target: SidebarTarget, cx: &mut Context<Self>) {
         self.sidebar_menu = Some((x, y, target));
         cx.notify();
@@ -15693,8 +16072,7 @@ impl Shuffle {
             // saved SFTP servers, and Connect to Server. The boot disk and home
             // live in Favorites, so they aren't duplicated here.
             for (label, path) in volumes {
-                let kind = volume_kind(&path);
-                push_nav(&mut items, cx, &mut key, label, NavIcon::Volume(kind), path, current, collapsed);
+                push_volume_nav(&mut items, cx, &mut key, label, path, current, collapsed);
             }
             // Saved SFTP servers — click to connect and browse remotely.
             for server in sftp_servers() {
@@ -16615,7 +16993,7 @@ impl Shuffle {
         let item_count = if find_active {
             tab.find_results.len()
         } else {
-            tab.entries.len() + usize::from(has_parent)
+            tab.rows_len() + usize::from(has_parent)
         };
         let scroll = tab.scroll_handle.clone();
         let h_scroll = tab.h_scroll.clone();
@@ -16813,10 +17191,21 @@ impl Shuffle {
                             let tab = this.tab(pane);
                             let entry_ix = if find_active {
                                 tab.find_results[ix]
-                            } else if has_parent {
-                                ix - 1
                             } else {
-                                ix
+                                let row = ix - usize::from(has_parent);
+                                match tab.row_ref(row) {
+                                    Some(RowRef::Entry(e)) => e,
+                                    Some(RowRef::Spacer) => {
+                                        items.push(div().flex_none().w_full().h(px(ROW_H)).into_any_element());
+                                        continue;
+                                    }
+                                    Some(RowRef::Header(k)) => {
+                                        let (_, label, count) = &tab.group_marks[k];
+                                        items.push(group_header_row(label, *count, widths).into_any_element());
+                                        continue;
+                                    }
+                                    None => continue,
+                                }
                             };
                             let entry = &tab.entries[entry_ix];
                             let name = entry.name.clone();
@@ -17880,6 +18269,87 @@ fn push_nav(
         |_, _, _| {},
     );
     items.push(item.into_any_element());
+}
+
+/// A mounted volume row in the sidebar: navigates like [`push_nav`], with a ⏏
+/// button and a right-click menu (Open / Eject).
+#[allow(clippy::too_many_arguments)]
+fn push_volume_nav(
+    items: &mut Vec<AnyElement>,
+    cx: &Context<Shuffle>,
+    key: &mut usize,
+    label: String,
+    target: PathBuf,
+    current: &Path,
+    collapsed: bool,
+) {
+    *key += 1;
+    let t = theme();
+    let active = target.as_path() == current;
+    let tooltip = format!("{label}\n{}", display_path(&target));
+    let nav_target = target.clone();
+    let right_target = target.clone();
+    let eject_target = target.clone();
+    let eject = div()
+        .id(("eject", *key))
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .text_color(rgb(t.text_dim))
+        .hover(|s| s.bg(rgb(t.selected)).text_color(rgb(t.text)))
+        .child("\u{23cf}")
+        .tooltip(tip(format!("Eject \u{201c}{label}\u{201d}")))
+        // Keep the row's own click (navigate) from firing underneath.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.eject_volume(eject_target.clone(), cx);
+        }))
+        .into_any_element();
+    let item = nav_item_with(
+        label,
+        tooltip,
+        nav_icon_el(NavIcon::Volume(volume_kind(&target)), &theme(), active),
+        *key,
+        active,
+        collapsed,
+        cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.navigate_to(nav_target.clone(), cx);
+        }),
+        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            let (x, y) = (f64::from(ev.position.x) as f32, f64::from(ev.position.y) as f32);
+            this.open_sidebar_menu(x, y, SidebarTarget::Volume(right_target.clone()), cx);
+            cx.stop_propagation();
+        }),
+        Some(eject),
+    );
+    items.push(item.into_any_element());
+}
+
+/// Eject (or, for network shares, unmount) the volume mounted at `path`.
+/// Returns an error message on failure (e.g. "in use by …").
+fn eject_mount(path: &Path) -> Result<(), String> {
+    let run = |verb: &str| {
+        Command::new("diskutil")
+            .arg(verb)
+            .arg(path)
+            .output()
+            .map_err(|e| e.to_string())
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(())
+                } else {
+                    let mut msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    if msg.is_empty() {
+                        msg = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    }
+                    Err(msg.lines().last().unwrap_or("unknown error").to_string())
+                }
+            })
+    };
+    // `eject` takes the whole physical disk (all its partitions) offline, as
+    // Finder does; shares and some images only support `unmount`.
+    run("eject").or_else(|e| if path.exists() { run("unmount").map_err(|_| e) } else { Ok(()) })
 }
 
 /// Like [`push_nav`] but for a bookmark, which may be a file or a folder:
@@ -20344,6 +20814,7 @@ fn revert_renames(pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn nav_item(
     label: String,
     tooltip: String,
@@ -20353,6 +20824,23 @@ fn nav_item(
     collapsed: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_right: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    nav_item_with(label, tooltip, icon, key, active, collapsed, on_click, on_right, None)
+}
+
+/// [`nav_item`] with an optional element pinned to the row's right edge (the
+/// ⏏ button on volumes). It's dropped in the collapsed rail.
+#[allow(clippy::too_many_arguments)]
+fn nav_item_with(
+    label: String,
+    tooltip: String,
+    icon: AnyElement,
+    key: usize,
+    active: bool,
+    collapsed: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_right: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    trailing: Option<AnyElement>,
 ) -> impl IntoElement {
     let t = theme();
     let mut base = div()
@@ -20377,7 +20865,8 @@ fn nav_item(
     let base = if collapsed {
         base
     } else {
-        base.child(div().min_w_0().overflow_hidden().child(label))
+        base.child(div().flex_1().min_w_0().overflow_hidden().child(label))
+            .children(trailing)
     };
     base.tooltip(tip(tooltip))
         .on_click(on_click)
@@ -20868,6 +21357,24 @@ impl Element for WheelZoom {
     }
 }
 
+/// A section header row in a grouped List view: "Kind  ·  N items".
+fn group_header_row(label: &str, count: usize, widths: ColumnWidths) -> impl IntoElement {
+    let _ = widths;
+    let noun = if count == 1 { "item" } else { "items" };
+    div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .w_full()
+        .h(px(ROW_H))
+        .px_3()
+        .gap_2()
+        .bg(Theme::alpha(theme().border, 0x55))
+        .text_xs()
+        .child(div().text_color(rgb(theme().text)).child(label.to_string()))
+        .child(div().text_color(rgb(theme().text_dim)).child(format!("{count} {noun}")))
+}
+
 /// A human-readable kind label for a file (e.g. "Microsoft Excel", "DWG File").
 fn kind_label(name: &str, is_dir: bool) -> String {
     if is_dir {
@@ -21196,6 +21703,13 @@ fn sidebar_locations() -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
             (cloud, vols)
         }
     }
+}
+
+/// Rescan cloud locations and volumes and store them for the sidebar. Blocking
+/// (a stale network mount can stall it), so call it off the main thread.
+fn rescan_sidebar_now() {
+    let fresh = (Instant::now(), cloud_locations(), mounted_volumes());
+    *SIDEBAR_SCAN.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(fresh);
 }
 
 /// List a folder's visible subdirectories (sorted case-insensitively) plus its
@@ -22332,8 +22846,45 @@ define_class!(
             // original file.
             NSDragOperation::Copy
         }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn ended(&self, _session: &NSDraggingSession, _point: objc2_foundation::NSPoint, _op: NSDragOperation) {
+            end_gpui_drag();
+        }
     }
 );
+
+thread_local! {
+    /// The GPUI view that started the current native drag.
+    static DRAG_VIEW: RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSView>>> = const { RefCell::new(None) };
+}
+
+/// The native drag session swallows the mouse-up, so gpui never learns the
+/// button was released: its macOS backend keeps replaying the last
+/// pressed-button move every 16 ms, which drags hover (and the marquee) back to
+/// where the drag began (#30). Hand gpui's view the missing mouse-up, far
+/// outside the window so it can't complete a click on any row.
+fn end_gpui_drag() {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    let Some(view) = DRAG_VIEW.with(|v| v.borrow_mut().take()) else { return };
+    let Some(window) = view.window() else { return };
+    let up = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseUp,
+        objc2_foundation::NSPoint::new(-100_000.0, -100_000.0),
+        NSEventModifierFlags::empty(),
+        objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        0.0,
+    );
+    if let Some(up) = up {
+        unsafe {
+            let _: () = objc2::msg_send![&*view, mouseUp: &*up];
+        }
+    }
+}
 
 thread_local! {
     /// One shared dragging-source instance, reused for every drag.
@@ -22492,6 +23043,7 @@ fn start_os_file_drag(view_ptr: *mut std::ffi::c_void, paths: &[PathBuf]) {
 
     let source = drag_source(mtm);
     let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
+    DRAG_VIEW.with(|v| *v.borrow_mut() = Some(objc2::Message::retain(view)));
     let _ = view.beginDraggingSessionWithItems_event_source(&array, &event, source_proto);
 }
 
@@ -27605,10 +28157,11 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\ncustom_icon_quality={}\n",
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\ncustom_icon_quality={}\ndouble_click_folders={}\ngroup_by_kind={}\n",
             p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
             p.sidebar_icon, p.dir_text, p.sidebar_text, p.folder_color, p.icon_label_font,
-            p.icon_label_scale, p.custom_icon_quality
+            p.icon_label_scale, p.custom_icon_quality,
+            p.double_click_folders, p.group_by_kind
         );
         let _ = fs::write(&file, body);
     }
@@ -27787,6 +28340,8 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         "waterfall" => p.waterfall = on,
         "show_hidden" => p.show_hidden = on,
         "settings_in_tab" => p.settings_in_tab = on,
+        "double_click_folders" => p.double_click_folders = on,
+        "group_by_kind" => p.group_by_kind = on,
         "thumbs" => p.thumbs = on,
         "thumbs_covers" => p.thumbs_covers = on,
         "thumbs_video" => p.thumbs_video = on,
@@ -28707,6 +29262,43 @@ mod tests {
         );
         assert_eq!(natural_compare(b"abc", b"abc"), std::cmp::Ordering::Equal);
         assert_eq!(natural_compare(b"ab", b"abc"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn group_by_kind_row_mapping() {
+        let t = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
+        let mut v = vec![
+            entry("b.pdf", false, 1, t),
+            entry("a.png", false, 1, t),
+            entry("dir", true, 0, t),
+            entry("a.pdf", false, 1, t),
+        ];
+        sort_entries(&mut v, SortKey::Name, true);
+        let marks = group_entries_by_kind(&mut v, false);
+        // Broad categories in a fixed order: Folders, Images, PDF.
+        assert_eq!(marks.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Folders", "Images", "PDF"]);
+        assert_eq!(marks.iter().map(|m| m.2).collect::<Vec<_>>(), [1, 1, 2]);
+        let n: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(n, ["dir", "a.png", "a.pdf", "b.pdf"]);
+        let mut tab = Tab::new(PathBuf::from("/"));
+        tab.entries = v;
+        set_active_prefs(Prefs { group_by_kind: true, ..Prefs::default() });
+        tab.group_marks = marks;
+        assert!(tab.grouped());
+        assert_eq!(tab.rows_len(), 9);
+        let refs: Vec<_> = (0..9).map(|r| tab.row_ref(r).unwrap()).collect();
+        assert_eq!(
+            refs,
+            [
+                RowRef::Header(0), RowRef::Entry(0),
+                RowRef::Spacer, RowRef::Header(1), RowRef::Entry(1),
+                RowRef::Spacer, RowRef::Header(2), RowRef::Entry(2), RowRef::Entry(3),
+            ]
+        );
+        assert!(tab.row_ref(9).is_none());
+        for e in 0..4 {
+            assert_eq!(tab.row_ref(tab.entry_row(e)), Some(RowRef::Entry(e)));
+        }
     }
 
     #[test]
