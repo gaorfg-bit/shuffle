@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="logo2%20Background%20Removed.png" width="120" alt="Shuffle logo" />
+<img src="docs/icon.png" width="120" alt="Shuffle logo" />
 
 # Shuffle
 
