@@ -410,6 +410,9 @@ struct Prefs {
     /// Require a double-click to open a folder in the list/icon views (a single
     /// click only selects it), like Finder. Off by default: a click opens.
     double_click_folders: bool,
+    /// Return opens the selected item (folders enter, files open) instead of
+    /// renaming it, like orthodox / Windows file managers. Off: Finder-style.
+    enter_opens: bool,
     /// "Group by Kind" in the List view (sections per kind). Global: applies to
     /// every tab and pane, and survives restarts.
     group_by_kind: bool,
@@ -452,6 +455,7 @@ impl Default for Prefs {
             // Shuffle here ships with Finder's rule: one click selects, a
             // double click opens (their option can turn it back off).
             double_click_folders: true,
+            enter_opens: false,
             group_by_kind: false,
         }
     }
@@ -493,6 +497,7 @@ thread_local! {
         thumbs_covers: true,
         thumbs_video: true,
         double_click_folders: true,
+        enter_opens: false,
         group_by_kind: false,
     }) };
 }
@@ -1297,7 +1302,7 @@ impl Keymap {
         const FIXED: &[(&str, &str)] = &[
             ("space", "Space (preview)"),
             ("shift-space", "⇧Space (Quick Look)"),
-            ("enter", "↩ (rename)"),
+            ("enter", "↩ (rename / open)"),
             ("backspace", "⌫ (enclosing folder)"),
             ("delete", "fn⌫ (Move to Trash)"),
             ("escape", "Esc (clear selection)"),
@@ -1492,6 +1497,8 @@ struct Settings {
     /// In-progress typed entry for the search-window opacity (the digits shown
     /// while the value field is focused). `None` when not editing.
     opacity_edit: Option<String>,
+    /// Why making Shuffle the default folder app failed (shown under its toggle).
+    folder_app_error: Option<String>,
 }
 
 /// Section names shown as nested rail items for a settings tab (and the order
@@ -1526,6 +1533,7 @@ impl Settings {
             recording: None,
             color_edit: None,
             opacity_edit: None,
+            folder_app_error: None,
         }
     }
 
@@ -2175,6 +2183,41 @@ impl Settings {
                         }),
                     )
                     .into_any_element(),
+                    toggle_row(
+                        "tg-enter-opens",
+                        "Return opens items",
+                        "Return enters the selected folder or opens the selected file. Off by default: Return renames, like Finder (F2 always renames).",
+                        p.enter_opens,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            let mut np = prefs();
+                            np.enter_opens = !np.enter_opens;
+                            apply_prefs(np, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    toggle_row(
+                        "tg-default-folder-app",
+                        "Open folders in Shuffle",
+                        &match &self.folder_app_error {
+                            None => "Make Shuffle the default app for folders, so \u{201c}open .\u{201d} in Terminal and folders opened from other apps show up here instead of Finder. Finder itself keeps working. Turn off to hand folders back to Finder.".to_string(),
+                            Some(e) => format!("\u{26a0} Couldn\u{2019}t change the default folder app: {e}"),
+                        },
+                        default_folder_app_cached(),
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let want = !default_folder_app_cached();
+                            match set_default_folder_app(want) {
+                                Ok(()) => {
+                                    this.folder_app_error = None;
+                                    DEFAULT_FOLDER_APP.store(is_default_folder_app(), Ordering::Relaxed);
+                                }
+                                Err(e) => this.folder_app_error = Some(e),
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+
                     toggle_row(
                         "tg-filter-button",
                         "Filter button",
@@ -4284,6 +4327,12 @@ fn mi(
     }
 }
 
+/// The fixed-key hint for Rename in menus: ↩, unless Return is set to open
+/// items (then Rename is only its rebindable shortcut, shown elsewhere).
+fn rename_hint() -> &'static str {
+    if prefs().enter_opens { "" } else { "↩" }
+}
+
 fn mi_hint(
     label: impl Into<String>,
     hint: &'static str,
@@ -6286,6 +6335,23 @@ impl Shuffle {
 
     /// Scroll an item into view in `pane`, select it, and make it the focused
     /// entry (inspector target / rename target).
+    /// Open a folder (or a file's folder, with the file selected) that came
+    /// from outside the app, in a new tab of the active pane — unless that
+    /// pane is already showing it.
+    fn open_external(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let is_dir = path.is_dir();
+        let dir = if is_dir { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_else(home_dir) };
+        let pane = self.active_pane.min(self.panes.len() - 1);
+        if self.tab(pane).current_dir != dir || self.tab(pane).remote.is_some() || self.tab(pane).settings {
+            self.new_tab_in(pane, cx);
+            self.navigate_in(pane, dir, cx);
+        }
+        if !is_dir {
+            self.reveal_in_pane(pane, path, cx);
+        }
+        cx.notify();
+    }
+
     fn reveal_in_pane(&mut self, pane: usize, path: PathBuf, cx: &mut Context<Self>) {
         if !self.scroll_to_path(pane, &path, cx) {
             // Not listed yet (the folder is still re-reading): scroll once it is.
@@ -6905,7 +6971,7 @@ impl Shuffle {
                 ("Page up / down", "PgUp / PgDn"),
                 ("Show / hide the preview", "Space"),
                 ("System Quick Look", "⇧Space"),
-                ("Rename", "↩"),
+                if prefs().enter_opens { ("Open the selection", "↩") } else { ("Rename", "↩") },
                 ("Enclosing folder", "⌫"),
                 ("Move to Trash", "fn ⌫"),
                 ("Clear the selection", "Esc"),
@@ -8227,16 +8293,41 @@ impl Shuffle {
         cx.notify();
         let dir = self.tab(pane).current_dir.clone();
         cx.spawn(async move |this, cx| {
-            let done = targets.clone();
-            cx.background_spawn(async move {
-                for f in &targets {
-                    let _ = Command::new(&tool).arg("download").arg(f).status();
+            let mut failed: Vec<(PathBuf, String)> = Vec::new();
+            for f in targets {
+                // The helper bounds itself (300 s for a third-party download);
+                // this parent-side deadline is the backstop if it wedges anyway,
+                // so one stuck file can't hold up the rest of the batch.
+                let (t, path) = (tool.clone(), f.clone());
+                let res = cx
+                    .background_spawn(async move {
+                        let mut cmd = Command::new(&t);
+                        cmd.arg("download").arg(&path);
+                        run_with_deadline(cmd, CLOUDCTL_DEADLINE)
+                    })
+                    .await;
+                if let Err(e) = res {
+                    failed.push((f.clone(), e));
                 }
-            })
-            .await;
+                // Clear each file's ↻ badge as soon as it's done.
+                if this
+                    .update(cx, |this, cx| {
+                        this.cloud_busy.remove(&f);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
-                for f in &done {
-                    this.cloud_busy.remove(f);
+                if let Some((f, e)) = failed.first() {
+                    let name = path_label(f);
+                    this.remote_error = Some(if failed.len() == 1 {
+                        format!("Couldn\u{2019}t download \u{201c}{name}\u{201d}: {e}")
+                    } else {
+                        format!("Couldn\u{2019}t download {} files (e.g. \u{201c}{name}\u{201d}: {e})", failed.len())
+                    });
                 }
                 // Re-read the folder so freshly-materialized files lose the badge.
                 if this.tab(pane).current_dir == dir {
@@ -8645,7 +8736,7 @@ impl Shuffle {
             // --- file ops ---
             if !many {
                 let p = path.clone();
-                nodes.push(mi_hint("Rename", "↩", move |this, window, cx| {
+                nodes.push(mi_hint("Rename", rename_hint(), move |this, window, cx| {
                     this.close_context_menu(cx);
                     this.begin_rename(pane, p.clone(), window, cx);
                 }));
@@ -8845,7 +8936,7 @@ impl Shuffle {
             }
             nodes.push(MenuNode::Sep);
             let p = path.clone();
-            nodes.push(mi_hint("Rename", "↩", move |this, window, cx| {
+            nodes.push(mi_hint("Rename", rename_hint(), move |this, window, cx| {
                 this.close_context_menu(cx);
                 this.begin_rename(pane, p.clone(), window, cx);
             }));
@@ -11553,6 +11644,12 @@ impl Shuffle {
                     "right" => Some((1, 0)),
                     _ => None,
                 };
+                // Keyboard navigation takes over from the mouse: Enter should act
+                // on the row the arrows reached, not one the pointer rests on.
+                // (Hover is re-armed the next time the pointer enters a row.)
+                if delta.is_some() || matches!(key, "home" | "end" | "pageup" | "pagedown") {
+                    self.hovered = None;
+                }
                 let view = self.tab(pane).view;
                 let linear = view != ViewMode::Columns;
                 // ⇧-arrows extend the selection (List / Icons / Gallery).
@@ -11634,7 +11731,10 @@ impl Shuffle {
             // else the focused one (Finder-style; not rebindable). The hover
             // target must still live in that pane's current folder — a stale
             // hover from before a navigation must never rename off-screen.
-            if !cmd && key == "enter" {
+            if !cmd && key == "enter" && prefs().enter_opens {
+                // Opens the keyboard selection (never the item under the mouse).
+                self.run_key_action(KeyAction::Open, window, cx);
+            } else if !cmd && key == "enter" {
                 let hovered = self.hovered.clone().filter(|(hp, p)| {
                     *hp < self.panes.len()
                         && p.parent() == Some(self.tab(*hp).current_dir.as_path())
@@ -14549,9 +14649,20 @@ impl Shuffle {
                     .rounded_md()
                     .overflow_hidden()
                     .bg(rgb(0x000000))
-                    .when(video, |d| d.flex_1().min_h(px(120.0)))
+                    // Video: take the free height and no more — a tall
+                    // (portrait) poster must not stretch the slot past the
+                    // pane, or the native player positioned over it runs off
+                    // the bottom. The poster is letterboxed inside instead.
+                    .when(video, |d| d.flex_1().min_h(px(120.0)).h_0())
                     .when(!video, |d| d.flex_none().h(px(46.0)))
-                    .when_some(poster.clone().filter(|_| video), |d, p| d.child(img_el(p)))
+                    .when_some(poster.clone().filter(|_| video), |d, p| {
+                        d.child(
+                            img(ImageSource::Render(p))
+                                .absolute()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .when(live, |d| {
                         d.child(
                             gpui::canvas(
@@ -19398,6 +19509,51 @@ fn removebg_path() -> Option<PathBuf> {
     cand.exists().then_some(cand)
 }
 
+/// Parent-side cap on one `cloudctl` run: the helper's own deadline (300 s for
+/// a third-party download) plus slack. Only reached if the helper wedges.
+const CLOUDCTL_DEADLINE: Duration = Duration::from_secs(330);
+
+/// Run `cmd` to completion, but kill and reap it if it's still running after
+/// `limit`. Returns `Err` with the helper's message (stderr) on failure, or a
+/// timeout message.
+fn run_with_deadline(mut cmd: Command, limit: Duration) -> Result<(), String> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // Drain stderr on a thread so a chatty child can't block on a full pipe.
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let err = reader.join().unwrap_or_default();
+    match status {
+        None => Err("timed out talking to the cloud provider".into()),
+        Some(st) if st.success() => Ok(()),
+        Some(_) => Err(err.trim().lines().last().unwrap_or("failed").to_string()),
+    }
+}
+
 /// Path to the bundled `cloudctl` Swift helper (download/evict cloud files).
 fn cloudctl_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -20913,6 +21069,8 @@ fn rename_field(rename_text: &(String, usize, Option<usize>, bool)) -> AnyElemen
         .border_1()
         .border_color(rgb(edge))
         .text_color(rgb(if *invalid { RENAME_ERR_COLOR } else { t.text }))
+        .overflow_hidden()
+        .whitespace_nowrap()
         .flex()
         .items_center();
     let n = txt.chars().count();
@@ -20920,29 +21078,50 @@ fn rename_field(rename_text: &(String, usize, Option<usize>, bool)) -> AnyElemen
     let sel = anchor
         .filter(|&a| a != cursor)
         .map(|a| (a.min(cursor), a.max(cursor)));
-    if let Some((lo, hi)) = sel {
-        // Highlighted selection between the plain head and tail.
-        let (bl, bh) = (char_byte(txt, lo), char_byte(txt, hi));
-        field
-            .child(div().flex_none().child(txt[..bl].to_string()))
-            .child(
+    // The text (char range a..b) as plain / selected spans.
+    let spans = |a: usize, b: usize| -> Vec<AnyElement> {
+        let mut cuts = vec![a, b];
+        if let Some((lo, hi)) = sel {
+            cuts.extend([lo.clamp(a, b), hi.clamp(a, b)]);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.windows(2)
+            .map(|w| {
+                let s = txt[char_byte(txt, w[0])..char_byte(txt, w[1])].to_string();
+                let selected = sel.is_some_and(|(lo, hi)| w[0] >= lo && w[1] <= hi);
                 div()
                     .flex_none()
-                    .bg(Theme::alpha(edge, 0x66))
-                    .rounded_sm()
-                    .child(txt[bl..bh].to_string()),
-            )
-            .child(div().flex_none().child(txt[bh..].to_string()))
-            .into_any_element()
-    } else {
-        // Static caret at the cursor position.
-        let b = char_byte(txt, cursor);
-        field
-            .child(div().flex_none().child(txt[..b].to_string()))
-            .child(div().flex_none().w(px(1.5)).h(px(14.0)).bg(rgb(t.text)))
-            .child(div().flex_none().child(txt[b..].to_string()))
-            .into_any_element()
-    }
+                    .when(selected, |d| d.bg(Theme::alpha(edge, 0x66)).rounded_sm())
+                    .child(s)
+                    .into_any_element()
+            })
+            .collect()
+    };
+    // Split at the caret so a name longer than the column scrolls to
+    // keep the caret in view instead of spilling into the next columns:
+    // the head is right-aligned (its start clips first) and the tail is
+    // left-aligned and gives up its space before the head does.
+    let head = div()
+        .flex_shrink()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .justify_end()
+        .children(spans(0, cursor));
+    let mut tail = div()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .children(spans(cursor, n));
+    tail.style().flex_shrink = Some(1000.0);
+    field
+        .child(head)
+        .when(sel.is_none(), |f| {
+            f.child(div().flex_none().w(px(1.5)).h(px(14.0)).bg(rgb(t.text)))
+        })
+        .child(tail)
+        .into_any_element()
 }
 
 /// One clickable listing row in the main pane: icon · name · kind · date · size.
@@ -28157,11 +28336,11 @@ fn save_prefs(p: &Prefs) {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\ncustom_icon_quality={}\ndouble_click_folders={}\ngroup_by_kind={}\n",
+            "terminal={}\nterm_history={}\npreview={}\npreview_pages={}\ninfo={}\nshow_parent={}\nsidebar_collapsed={}\nrecent_limit={}\npalette_history={}\ngroups_enabled={}\nshow_filter_button={}\nshow_fps={}\nscript_actions={}\nssh_use_system={}\nssh_configured={}\nwaterfall={}\npalette_opacity={}\nshow_hidden={}\nsettings_in_tab={}\nthumbs={}\nthumbs_covers={}\nthumbs_video={}\nsidebar_icon={:06x}\ndir_text={:06x}\nsidebar_text={:06x}\nfolder_color={:06x}\nicon_label_font={}\nicon_label_scale={}\ncustom_icon_quality={}\ndouble_click_folders={}\nenter_opens={}\ngroup_by_kind={}\n",
             p.terminal, p.term_history, p.preview, p.preview_pages, p.info, p.show_parent, p.sidebar_collapsed, p.recent_limit, p.palette_history, p.groups_enabled, p.show_filter_button, p.show_fps, p.script_actions, p.ssh_use_system, p.ssh_configured, p.waterfall, p.palette_opacity, p.show_hidden, p.settings_in_tab, p.thumbs, p.thumbs_covers, p.thumbs_video,
             p.sidebar_icon, p.dir_text, p.sidebar_text, p.folder_color, p.icon_label_font,
             p.icon_label_scale, p.custom_icon_quality,
-            p.double_click_folders, p.group_by_kind
+            p.double_click_folders, p.enter_opens, p.group_by_kind
         );
         let _ = fs::write(&file, body);
     }
@@ -28341,6 +28520,7 @@ fn apply_pref_line(p: &mut Prefs, k: &str, v: &str) {
         "show_hidden" => p.show_hidden = on,
         "settings_in_tab" => p.settings_in_tab = on,
         "double_click_folders" => p.double_click_folders = on,
+        "enter_opens" => p.enter_opens = on,
         "group_by_kind" => p.group_by_kind = on,
         "thumbs" => p.thumbs = on,
         "thumbs_covers" => p.thumbs_covers = on,
@@ -28776,6 +28956,13 @@ fn main() {
         std::env::consts::ARCH
     ));
     let app = Application::new();
+    // Folders handed to us by macOS (\`open .\` once Shuffle is the default
+    // folder app, Open With, drops on the Dock icon). They can arrive before
+    // the window exists, so they're queued and handled once the app runs.
+    let (url_tx, url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.unbounded_send(urls);
+    });
     // Re-open the window when the Dock icon is clicked after the last window was
     // closed (otherwise the app stays running with no way to show it).
     app.on_reopen(|cx: &mut App| {
@@ -28880,7 +29067,103 @@ fn main() {
 
         open_main_window(cx);
         cx.activate(true);
+
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            let mut rx = url_rx;
+            while let Some(urls) = rx.next().await {
+                let paths: Vec<PathBuf> = urls.iter().filter_map(|u| file_url_path(u)).collect();
+                if !paths.is_empty() && cx.update(|cx| open_external_paths(paths, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     });
+}
+
+/// A `file://` URL → its filesystem path (percent-decoded via NSURL).
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    use objc2_foundation::{NSString, NSURL};
+    let u = NSURL::URLWithString(&NSString::from_str(url))?;
+    if !u.isFileURL() {
+        return None;
+    }
+    Some(PathBuf::from(u.path()?.to_string()))
+}
+
+/// Show folders macOS asked us to open: each in a new tab of the main window
+/// (a file opens its folder with it selected). Reopens the window if closed.
+fn open_external_paths(paths: Vec<PathBuf>, cx: &mut App) {
+    let live = || MAIN_VIEW.with(|v| v.borrow().as_ref().and_then(|w| w.upgrade()));
+    if cx.windows().is_empty() || live().is_none() {
+        open_main_window(cx);
+    }
+    if let Some(view) = live() {
+        view.update(cx, |this, cx| {
+            for p in paths {
+                this.open_external(p, cx);
+            }
+        });
+    }
+    cx.activate(true);
+}
+
+/// Cached [`is_default_folder_app`] for the Settings toggle (asking Launch
+/// Services on every repaint would be wasteful). Read once, then updated
+/// whenever the toggle changes it.
+static DEFAULT_FOLDER_APP: AtomicBool = AtomicBool::new(false);
+static DEFAULT_FOLDER_APP_INIT: std::sync::Once = std::sync::Once::new();
+
+fn default_folder_app_cached() -> bool {
+    DEFAULT_FOLDER_APP_INIT.call_once(|| DEFAULT_FOLDER_APP.store(is_default_folder_app(), Ordering::Relaxed));
+    DEFAULT_FOLDER_APP.load(Ordering::Relaxed)
+}
+
+/// The content type macOS uses for folders, and the bundle ids that can own it.
+const FOLDER_UTI: &str = "public.folder";
+const SHUFFLE_BUNDLE_ID: &str = "com.shuffle.app";
+const FINDER_BUNDLE_ID: &str = "com.apple.finder";
+const LS_ROLES_ALL: u32 = 0xFFFF_FFFF;
+
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    // CFStringRef arguments; NSString is toll-free bridged.
+    fn LSSetDefaultRoleHandlerForContentType(content_type: *const std::ffi::c_void, role: u32, bundle_id: *const std::ffi::c_void) -> i32;
+    fn LSCopyDefaultRoleHandlerForContentType(content_type: *const std::ffi::c_void, role: u32) -> *mut std::ffi::c_void;
+}
+
+/// Whether Shuffle is the system's default app for folders (`open .`).
+fn is_default_folder_app() -> bool {
+    use objc2_foundation::NSString;
+    let ct = NSString::from_str(FOLDER_UTI);
+    // SAFETY: CoreServices call with a valid CFString; the result follows the
+    // Copy rule (+1), which Retained takes ownership of.
+    let id = unsafe {
+        let raw = LSCopyDefaultRoleHandlerForContentType(&*ct as *const NSString as *const std::ffi::c_void, LS_ROLES_ALL);
+        if raw.is_null() {
+            return false;
+        }
+        objc2::rc::Retained::<NSString>::from_raw(raw as *mut NSString)
+    };
+    id.is_some_and(|s| s.to_string().eq_ignore_ascii_case(SHUFFLE_BUNDLE_ID))
+}
+
+/// Make Shuffle (`on`) or Finder the default app for folders. Finder's own
+/// windows are unaffected either way; this changes who answers `open <dir>`.
+fn set_default_folder_app(on: bool) -> Result<(), String> {
+    use objc2_foundation::NSString;
+    let ct = NSString::from_str(FOLDER_UTI);
+    let id = NSString::from_str(if on { SHUFFLE_BUNDLE_ID } else { FINDER_BUNDLE_ID });
+    // SAFETY: both arguments are valid CFStrings for the duration of the call.
+    let status = unsafe {
+        LSSetDefaultRoleHandlerForContentType(
+            &*ct as *const NSString as *const std::ffi::c_void,
+            LS_ROLES_ALL,
+            &*id as *const NSString as *const std::ffi::c_void,
+        )
+    };
+    if status == 0 { Ok(()) } else { Err(format!("macOS refused the change (error {status})")) }
 }
 
 /// Open the main explorer window.
@@ -29001,6 +29284,22 @@ mod tests {
             assert_eq!((decoded.size(0).width.0,decoded.size(0).height.0),(expected.0 as i32,expected.1 as i32));
         }
         set_active_prefs(before); fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn run_with_deadline_kills_a_stalled_child() {
+        let mut slow = Command::new("/bin/sleep");
+        slow.arg("30");
+        let t = Instant::now();
+        let r = run_with_deadline(slow, Duration::from_millis(300));
+        assert!(r.unwrap_err().contains("timed out"));
+        assert!(t.elapsed() < Duration::from_secs(5), "should not wait for the child");
+
+        assert_eq!(run_with_deadline(Command::new("/usr/bin/true"), Duration::from_secs(5)), Ok(()));
+
+        let mut bad = Command::new("/bin/sh");
+        bad.args(["-c", "echo 'download: nope' >&2; exit 1"]);
+        assert_eq!(run_with_deadline(bad, Duration::from_secs(5)), Err("download: nope".to_string()));
     }
 
     fn scratch(name: &str) -> PathBuf {
