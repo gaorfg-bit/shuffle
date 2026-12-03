@@ -4003,6 +4003,42 @@ fn uniform_top_row(offset_y: f32, content_height: f32, rows: usize) -> usize {
     ((scrolled / row_h).floor() as usize).min(rows - 1)
 }
 
+/// Entry indices covered by a marquee rectangle in Icons view.
+/// `x0..=x1` are relative to the grid's left edge (after the 8px padding);
+/// `y0..=y1` are content-space vertical coordinates.
+fn icons_marquee_indices(
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    cell_w: f32,
+    row_h: f32,
+    cols: usize,
+    total: usize,
+) -> Vec<usize> {
+    if total == 0 || cols == 0 || !(cell_w > 0.0) || !(row_h > 0.0) {
+        return Vec::new();
+    }
+    let rows = total.div_ceil(cols);
+    let r0 = ((y0 / row_h).floor() as i64).max(0);
+    let r1 = ((y1 / row_h).floor() as i64).min(rows as i64 - 1);
+    let c0 = ((x0 / cell_w).floor() as i64).max(0);
+    let c1 = ((x1 / cell_w).floor() as i64).min(cols as i64 - 1);
+    if r0 > r1 || c0 > c1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            let di = r as usize * cols + c as usize;
+            if di < total {
+                out.push(di);
+            }
+        }
+    }
+    out
+}
+
 /// Whether a click should open the entry. One click only selects it; opening
 /// takes a double click, the way Finder behaves for files and folders alike.
 fn opens_on_click(click_count: usize) -> bool {
@@ -7102,8 +7138,6 @@ impl Shuffle {
             .flex()
             .items_center()
             .gap_3()
-            .border_t_1()
-            .border_color(rgb(t.border))
             .bg(rgb(t.bg))
             .text_xs()
             .text_color(rgb(t.text_dim))
@@ -13685,6 +13719,53 @@ impl Shuffle {
         }
         self.marquee = Some((pane, start, (x, y)));
 
+        if self.tab(pane).view == ViewMode::Icons {
+            let (list_x, list_top, scrolled, content_h) = {
+                let st = self.tab(pane).scroll_handle.0.borrow();
+                let b = st.base_handle.bounds();
+                let content_h = st
+                    .last_item_size
+                    .map(|s| f32::from(s.contents.height))
+                    .unwrap_or(0.0);
+                (
+                    f64::from(b.origin.x) as f32,
+                    f64::from(b.origin.y) as f32,
+                    (-(f64::from(st.base_handle.offset().y) as f32)).max(0.0),
+                    content_h,
+                )
+            };
+            let (cell_w, icon_px) = self.icon_metrics(pane);
+            let cols = self.icon_cols(pane);
+            let cur_c = y - list_top + scrolled;
+            let y0 = start.1.min(cur_c).max(0.0);
+            let y1 = start.1.max(cur_c).max(0.0);
+            let x0 = start.0.min(x) - (list_x + 8.0);
+            let x1 = start.0.max(x) - (list_x + 8.0);
+            let mut sel = HashSet::new();
+            {
+                let tab = self.tab(pane);
+                let find = tab.find_query.is_some();
+                let total = if find {
+                    tab.find_results.len()
+                } else {
+                    tab.entries.len()
+                };
+                let rows = total.div_ceil(cols);
+                let row_h = if rows > 0 && content_h > 0.0 {
+                    content_h / rows as f32
+                } else {
+                    icon_px + 40.0
+                };
+                for di in icons_marquee_indices(x0, x1, y0, y1, cell_w, row_h, cols, total) {
+                    let ix = if find { tab.find_results[di] } else { di };
+                    sel.insert(tab.current_dir.join(&tab.entries[ix].name));
+                }
+            }
+            self.tab_mut(pane).selection = sel;
+            cx.notify();
+            return;
+        }
+
         // Map the vertical span to row indices using the list's geometry.
         let (list_top, scrolled) = self.list_geometry(pane);
         // The anchor (`start.1`) is content-space; only the cursor converts.
@@ -15976,10 +16057,6 @@ impl Shuffle {
                 .when(!collapsed, |d| d.justify_end())
                 .px_2()
                 .when(!collapsed, |d| d.cursor_default())
-                // The rule under the title band runs from the sidebar to the
-                // window edge, like the one under Finder's toolbar.
-                .border_b_1()
-                .border_color(rgb(theme().border))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|_, ev: &MouseDownEvent, window, _| {
@@ -17483,6 +17560,23 @@ impl Shuffle {
             .on_drop(cx.listener(move |this, drag: &ExternalPaths, _, cx| {
                 this.drop_files(pane, pane_dir.clone(), drag.paths().to_vec(), cx);
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if ev.modifiers.platform || ev.modifiers.shift {
+                        return;
+                    }
+                    if this.drag_candidate.is_some() {
+                        return;
+                    }
+                    this.begin_marquee(
+                        pane,
+                        f64::from(ev.position.x) as f32,
+                        f64::from(ev.position.y) as f32,
+                        cx,
+                    );
+                }),
+            )
             .child(
                 uniform_list(
                     ("icons", pane),
@@ -17580,6 +17674,7 @@ impl Shuffle {
                     cx.notify()
                 })),
             )
+            .children(self.marquee_rect(pane))
             .children(self.scrollbar_thumb(pane, cx))
             // (The filter box is rendered once at the pane level.)
             .into_any_element()
@@ -18103,16 +18198,31 @@ impl Render for Shuffle {
         }
         // Keep the folder watcher on whatever is now on screen.
         self.sync_watches();
-        // Main row: sidebar | content (canvas) | optional inspector.
-        let mut main_row = div()
+        // Main row: sidebar (full height) | right column (content + inspector, then footer).
+        let mut content_row = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.render_content(cx));
+        if let Some(inspector) = self.render_inspector(cx) {
+            content_row = content_row.child(inspector);
+        }
+        let right_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(content_row)
+            .child(self.render_footer(cx));
+
+        let main_row = div()
             .flex()
             .flex_1()
             .min_h_0()
             .child(self.render_sidebar(cx))
-            .child(self.render_content(cx));
-        if let Some(inspector) = self.render_inspector(cx) {
-            main_row = main_row.child(inspector);
-        }
+            .child(right_col);
 
         let mut root = div()
             .relative()
@@ -18276,7 +18386,6 @@ impl Render for Shuffle {
         }
 
         root = root.child(main_row);
-        root = root.child(self.render_footer(cx));
 
         // Terminal-mode command bar at the bottom.
         if prefs().terminal {
@@ -21665,9 +21774,24 @@ fn icon_element_sized(path: &Path, is_dir: bool, size: f32) -> AnyElement {
         lookup_icon(path).or_else(|| lookup_cached(FILE_KEY))
     };
     if let Some(handle) = handle {
-        return img(ImageSource::Render(handle))
+        // GPUI's MetalAtlas packs tiles with 0px padding and samples with
+        // linear filtering across UV 0..1, so the outer edge of an img() can
+        // bleed from neighboring atlas tiles (a 1px line beside the icon).
+        // Oversize by 2pt and clip to `size` so visible edges sample inside the tile.
+        return div()
             .w(px(size))
             .h(px(size))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .child(
+                img(ImageSource::Render(handle))
+                    .w(px(size + 2.0))
+                    .h(px(size + 2.0))
+                    .flex_none(),
+            )
             .into_any_element();
     }
     // Last resort only if the base icons couldn't be built.
@@ -23111,6 +23235,9 @@ fn start_native_window_move(window: &Window) {
         let native: *mut AnyObject = objc2::msg_send![view.cast::<AnyObject>(), window];
         let app: *mut AnyObject = objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
         let event: *mut AnyObject = objc2::msg_send![app, currentEvent];
+        if std::env::var_os("SHUFFLE_DRAG_DEBUG").is_some() {
+            eprintln!("[drag] window={} event={}", !native.is_null(), !event.is_null());
+        }
         if !native.is_null() && !event.is_null() {
             let _: () = objc2::msg_send![native, setMovable: true];
             let _: () = objc2::msg_send![native, performWindowDragWithEvent: event];
@@ -31754,5 +31881,23 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)"#;
             &mounts,
             &hidden
         ));
+    }
+
+    #[test]
+    fn icons_marquee_selects_2d_grid_cells() {
+        // 4 columns, 7 items -> 2 rows: [0, 1, 2, 3] and [4, 5, 6].
+        // Box covering columns 1..=2 across rows 0..=1 selects 1, 2, 5, 6.
+        assert_eq!(
+            icons_marquee_indices(120.0, 250.0, 20.0, 130.0, 100.0, 100.0, 4, 7),
+            vec![1, 2, 5, 6]
+        );
+        // Box covering column 3 across rows 0..=1 skips the empty slot at (1, 3).
+        assert_eq!(
+            icons_marquee_indices(310.0, 380.0, 10.0, 150.0, 100.0, 100.0, 4, 7),
+            vec![3]
+        );
+        // Box entirely in the left padding or past the last column selects nothing.
+        assert!(icons_marquee_indices(-8.0, -1.0, 0.0, 100.0, 100.0, 100.0, 4, 7).is_empty());
+        assert!(icons_marquee_indices(410.0, 500.0, 0.0, 100.0, 100.0, 100.0, 4, 7).is_empty());
     }
 }
