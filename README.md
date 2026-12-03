@@ -16,6 +16,15 @@ and a deep set of power user features and customization.
   <img src="docs/screenshot.png" alt="Shuffle in split view: a project folder in the list view on the left, a Pictures folder in the icon view on the right" width="900" />
 </p>
 
+## About this variant
+
+This is a personal fork of [WizenPainter/shuffle](https://github.com/WizenPainter/shuffle) (synced with **v0.5.5**) adding native macOS polish, Icons-view enhancements, and Finder-style defaults:
+
+* **Native macOS chrome & customization:** unified title band with tabs on the traffic-light row, full-height sidebar, SF Symbols across the toolbar and sidebar, customizable sidebar icon/text colors, folder name colors, Finder-style folder tinting, and configurable Icons-view label font & size.
+* **Icons view & thumbnails:** 2D marquee (box) selection in Icons view, `Cmd/Ctrl + scroll wheel` zoom stepping (List → Icons S/M/L/XL/XXL → Gallery), and opt-in media/cover/video thumbnails with proper GPU texture release.
+* **Finder-style defaults & QoL:** double-click to open folders enabled by default, real background folder sizes (unreadable folders no longer show `0 B`), cleaner `/Volumes` mount detection, `MetalAtlas` icon-bleed clipping fix, and quiet in-memory logging.
+* **Building this variant:** run `cargo build --release && ./make_app.sh` to assemble and sign `Shuffle.app` locally (avoid the in-app updater, which downloads upstream binaries).
+
 ## Philosophy
 
 macOS file managers are either too limited or too slow. Shuffle is a single,
